@@ -30,13 +30,16 @@ public static class ImuCsvWriter
             if (s.Utc is DateTime u)
                 sb.Append(DateTime.SpecifyKind(u, DateTimeKind.Utc).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", ci));
             sb.Append(',').Append(s.ElapsedS.ToString("0.###", ci))
-              .Append(',').Append(s.Ax.ToString("0.####", ci))
-              .Append(',').Append(s.Ay.ToString("0.####", ci))
-              .Append(',').Append(s.Az.ToString("0.####", ci))
-              .Append(',').Append(s.Gx.ToString("0.###", ci))
-              .Append(',').Append(s.Gy.ToString("0.###", ci))
-              .Append(',').Append(s.Gz.ToString("0.###", ci));
+              .Append(',').Append(Cell(s.Ax, "0.####"))
+              .Append(',').Append(Cell(s.Ay, "0.####"))
+              .Append(',').Append(Cell(s.Az, "0.####"))
+              .Append(',').Append(Cell(s.Gx, "0.###"))
+              .Append(',').Append(Cell(s.Gy, "0.###"))
+              .Append(',').Append(Cell(s.Gz, "0.###"));
             w.WriteLine(sb);
         }
+
+        // A reading the sensor did not take at this moment stays an empty cell.
+        string Cell(double v, string format) => double.IsNaN(v) ? "" : v.ToString(format, ci);
     }
 }

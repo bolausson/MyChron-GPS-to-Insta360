@@ -17,7 +17,25 @@ public sealed class TelemetryOverlayOptions
     public string SessionName = "";
     /// <summary>Preamble fields. An xrk supplies these; a CSV export does not.</summary>
     public string Racer = "", Vehicle = "", Championship = "";
+
+    /// <summary>The exact instant of the session start (t = 0), from GPS time. Telemetry Overlay times
+    /// every sample from it.</summary>
+    public DateTime? StartUtc;
+
+    /// <summary>Only when there is no <see cref="StartUtc"/>: the start by the logger's own clock, in its
+    /// local time, its zone unknown.</summary>
     public DateTime? StartLocal;
+
+    /// <summary>The zone the start is written in; this computer's by default. The UTC offset is written
+    /// with it, so Telemetry Overlay finds the same instant on a computer in any zone.</summary>
+    public TimeZoneInfo? TimeZone;
+
+    /// <summary>
+    /// Work around Telemetry Overlay skipping the first data row of an AiM file: a copy of the first row
+    /// is written ahead of it for it to skip, and the start line moves back one sample to match. Every
+    /// real row is then kept, timed exactly, and Telemetry Overlay's data time 0 is the session start.
+    /// </summary>
+    public bool PadFirstRow = true;
 }
 
 /// <summary>
@@ -98,10 +116,18 @@ public static class TelemetryOverlayCsv
             cols.Add(new("InlineAcc", "g", "0.00", Resample(t, imu.Select(s => -s.Ax).ToList(), grid)));
             cols.Add(new("LateralAcc", "g", "0.00", Resample(t, imu.Select(s => lateralSign * s.Ay).ToList(), grid)));
             cols.Add(new("VerticalAcc", "g", "0.00", Resample(t, imu.Select(s => s.Az).ToList(), grid)));
-            cols.Add(new("RollRate", "deg/s", "0.0", Resample(t, imu.Select(s => -s.Gx).ToList(), grid)));
-            cols.Add(new("PitchRate", "deg/s", "0.0", Resample(t, imu.Select(s => s.Gy).ToList(), grid)));
-            cols.Add(new("YawRate", "deg/s", "0.0", Resample(t, imu.Select(s => -s.Gz).ToList(), grid)));
-            used.UnionWith(new[] { "InlineAcc", "LateralAcc", "VerticalAcc", "RollRate", "PitchRate", "YawRate" });
+            used.UnionWith(new[] { "InlineAcc", "LateralAcc", "VerticalAcc" });
+
+            // The gyro is interpolated between the moments it was really sampled.
+            var gyro = imu.Where(s => s.HasGyro).ToList();
+            if (gyro.Count > 0)
+            {
+                var tg = gyro.Select(s => s.ElapsedS).ToList();
+                cols.Add(new("RollRate", "deg/s", "0.0", Resample(tg, gyro.Select(s => -s.Gx).ToList(), grid)));
+                cols.Add(new("PitchRate", "deg/s", "0.0", Resample(tg, gyro.Select(s => s.Gy).ToList(), grid)));
+                cols.Add(new("YawRate", "deg/s", "0.0", Resample(tg, gyro.Select(s => -s.Gz).ToList(), grid)));
+                used.UnionWith(new[] { "RollRate", "PitchRate", "YawRate" });
+            }
         }
 
         var fromImu = channels.Where(c => RaceStudioChannelScan.IsImuChannel(c.Name)).Select(c => c.Name).ToList();
@@ -109,22 +135,40 @@ public static class TelemetryOverlayCsv
             log?.Invoke($"    {string.Join(", ", fromImu)}: taken from the levelled IMU stream, not re-read");
 
         // Sorted by name so an xrk and a CSV export of the same session produce the same column order,
-        // whatever order the source happened to hand them over in.
-        foreach (var ch in channels.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase))
-        {
-            if (RaceStudioChannelScan.IsImuChannel(ch.Name)) continue;   // comes from the levelled stream
+        // whatever order the source happened to hand them over in. The IMU channels come from the
+        // levelled stream instead. A sample that is no number (an unconnected thermocouple reads
+        // +Infinity) is left out: interpolated, it would turn the whole column into NaN.
+        var entries = channels.Where(c => !RaceStudioChannelScan.IsImuChannel(c.Name))
+                              .OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase)
+                              .Select(c => (Ch: c, Header: TelemetryOverlayAliases.Resolve(c.Name, c.Units), Finite: Finite(c)))
+                              .ToList();
+        // Two channels wanting the same column: one that varies wins over a constant one (a MyChron 5S
+        // logs a dead input as "Internal Batt", flat at 0.06 V, beside its real battery), else the first
+        // by name. The other is passed through raw.
+        var owner = entries.Where(e => e.Finite.V.Count > 0 && !e.Ch.AllZero)
+                           .GroupBy(e => e.Header.Header)
+                           .ToDictionary(g => g.Key, g => (g.FirstOrDefault(e => !IsConstant(e.Finite.V)).Ch ?? g.First().Ch));
 
+        foreach (var (ch, resolved, finite) in entries)
+        {
             if (ch.AllZero)
             {
                 log?.Invoke($"    {ch.Name}: skipped, all {ch.Values.Count} samples are zero (sensor not connected?)");
                 continue;
             }
-
-            var header = TelemetryOverlayAliases.Resolve(ch.Name, ch.Units);
-            if (!used.Add(header.Header))
+            if (finite.V.Count == 0)
             {
-                // Two channels wanting the same column: keep the first, pass the rest through raw.
-                log?.Invoke($"    {ch.Name}: '{header.Header}' already taken, emitted verbatim as an extra stream");
+                log?.Invoke($"    {ch.Name}: skipped, none of its {ch.Values.Count} samples is a number (sensor not connected?)");
+                continue;
+            }
+
+            var header = resolved;
+            var winner = owner[header.Header];
+            if (!ReferenceEquals(winner, ch) || !used.Add(header.Header))
+            {
+                log?.Invoke(ReferenceEquals(winner, ch)
+                    ? $"    {ch.Name}: '{header.Header}' already taken, emitted verbatim as an extra stream"
+                    : $"    {ch.Name}: '{header.Header}' goes to {winner.Name}, emitted verbatim as an extra stream");
                 header = new ChannelHeader(ch.Name, ch.Units, ChannelBinding.Extra);
                 if (!used.Add(header.Header)) continue;
             }
@@ -137,9 +181,10 @@ public static class TelemetryOverlayCsv
                     _ => $"    {ch.Name} ({ch.Units}): no alias, emitted verbatim as an extra stream",
                 });
             }
-            if (ch.Constant) log?.Invoke($"      note: constant at {ch.Values[0].ToString("0.###", CultureInfo.InvariantCulture)}, kept anyway");
+            if (IsConstant(finite.V))
+                log?.Invoke($"      note: constant at {finite.V[0].ToString("0.###", CultureInfo.InvariantCulture)}, kept anyway");
 
-            var values = Resample(ch.Times, ch.Values, grid);
+            var values = Resample(finite.T, finite.V, grid);
             // The steering gauge renders mirrored, so this negation is what makes it read correctly.
             if (opt.InvertSteering && header.Header.Equals("Steering Angle", StringComparison.Ordinal))
                 for (int i = 0; i < values.Length; i++) values[i] = -values[i];
@@ -151,6 +196,11 @@ public static class TelemetryOverlayCsv
 
         WriteFile(path, cols, grid, laps, rate, opt);
         log?.Invoke($"    {rows} rows at {rate:0.#} Hz, {cols.Count} columns, {laps.Count} beacon marker(s)");
+        if (opt.PadFirstRow)
+            log?.Invoke("    plus a lead-in row, because Telemetry Overlay skips the first data row");
+        if (opt.StartUtc is not null)
+            log?.Invoke("    tip: set Telemetry Overlay's Time & Date gauge to 'GPS/File only'; with a positive " +
+                        "sync offset, its 'GPS/File + Real time' mode shows the time early by that offset");
     }
 
     /// <summary>RaceStudio lap numbering, where the out-lap is 0. There is no "Lap" alias, so it lands
@@ -169,6 +219,18 @@ public static class TelemetryOverlayCsv
     }
 
     /// <summary>Linear interpolation onto the grid, clamped at both ends rather than extrapolated.</summary>
+    /// <summary>A channel's samples that are numbers, with their times.</summary>
+    private static (List<double> T, List<double> V) Finite(ChannelSeries c)
+    {
+        var t = new List<double>(c.Values.Count);
+        var v = new List<double>(c.Values.Count);
+        for (int i = 0; i < c.Values.Count; i++)
+            if (double.IsFinite(c.Values[i])) { t.Add(c.Times[i]); v.Add(c.Values[i]); }
+        return (t, v);
+    }
+
+    private static bool IsConstant(List<double> v) => v.Count > 1 && v.Min() == v.Max();
+
     private static double[] Resample(IReadOnlyList<double> t, IReadOnlyList<double> v, double[] grid)
     {
         var outp = new double[grid.Length];
@@ -216,14 +278,37 @@ public static class TelemetryOverlayCsv
         // UTF-8 without a BOM, CRLF everywhere, every field quoted including the numbers.
         using var w = new StreamWriter(path, false, new UTF8Encoding(false), 1 << 20) { NewLine = "\r\n" };
 
-        string date = "", time = "";
-        if (opt.StartLocal is DateTime st)
+        // Telemetry Overlay times every sample from these two lines and the sample rate alone: it reads
+        // them with JavaScript's Date parser and ignores the values of the Time column. AiM writes the
+        // time to the minute ("4:44 PM"), which put every timestamp up to 59 s early, so it is written
+        // to the millisecond, with its UTC offset ("4:44:11.421 PM GMT+0200"): without one, the time
+        // is read in the zone of whichever computer opens the file. An empty Date makes Telemetry
+        // Overlay reject the whole file, so an unknown start is written as "Unknown", which loads
+        // without a clock. Invariant culture on purpose: day and month names must be English.
+        string date = "Unknown", time = "Unknown";
+        // The padding row sits one sample before the start, and the start moves back with it.
+        long lead = opt.PadFirstRow ? (long)Math.Round(TimeSpan.TicksPerSecond / rate) : 0;
+        if (opt.StartUtc is DateTime startUtc)
         {
-            // Invariant culture on purpose: the month and day names must be English whatever the
-            // machine's locale is.
-            date = st.ToString("dddd, MMMM ", ci) + st.Day.ToString(ci) + st.ToString(", yyyy", ci);
-            time = st.ToString("h:mm tt", ci);
+            long ms = (DateTime.SpecifyKind(startUtc, DateTimeKind.Utc).Ticks - lead + TimeSpan.TicksPerMillisecond / 2)
+                      / TimeSpan.TicksPerMillisecond;
+            var utc = new DateTime(ms * TimeSpan.TicksPerMillisecond, DateTimeKind.Utc);
+            TimeSpan off = (opt.TimeZone ?? TimeZoneInfo.Local).GetUtcOffset(utc);
+            var local = new DateTime(utc.Ticks + off.Ticks, DateTimeKind.Unspecified);
+            date = DateLine(local);
+            time = local.ToString("h:mm:ss.fff tt", ci) + " GMT" + (off < TimeSpan.Zero ? "-" : "+") +
+                   off.Duration().ToString("hhmm", ci);
         }
+        else if (opt.StartLocal is DateTime local)
+        {
+            // The logger's own clock: its zone is not known, so no offset is claimed. Milliseconds still,
+            // so moving it back for the lead-in row does not cost a whole second.
+            var st = local.AddTicks(-lead);
+            date = DateLine(st);
+            time = st.ToString("h:mm:ss.fff tt", ci);
+        }
+
+        string DateLine(DateTime d) => d.ToString("dddd, MMMM ", ci) + d.Day.ToString(ci) + d.ToString(", yyyy", ci);
 
         w.WriteLine(Row("Format", "AiM CSV File"));
         w.WriteLine(Row("Session", opt.SessionName));
@@ -247,7 +332,13 @@ public static class TelemetryOverlayCsv
         w.WriteLine();
 
         var sb = new StringBuilder(256);
-        for (int i = 0; i < grid.Length; i++)
+        // The lead-in row is an exact copy of the first row. Telemetry Overlay takes a row as data only
+        // if it starts with a digit, so it cannot carry a negative time; and the times in this column are
+        // ignored anyway, every row being timed from the start line and the sample rate.
+        if (opt.PadFirstRow && grid.Length > 0) w.WriteLine(Line(0));
+        for (int i = 0; i < grid.Length; i++) w.WriteLine(Line(i));
+
+        StringBuilder Line(int i)
         {
             sb.Clear();
             for (int c = 0; c < cols.Count; c++)
@@ -255,7 +346,7 @@ public static class TelemetryOverlayCsv
                 if (c > 0) sb.Append(',');
                 sb.Append('"').Append(cols[c].Values[i].ToString(cols[c].Format, ci)).Append('"');
             }
-            w.WriteLine(sb);
+            return sb;
         }
     }
 

@@ -167,6 +167,13 @@ public static class TrackBuilder
     /// the nudge applied just as it is to every fix. Trimming and downsampling do not move it, so those
     /// streams stay on the track however the track itself was built.
     /// </summary>
+    /// <summary>
+    /// <see cref="SessionStartUtc"/> only when it comes from GPS time: a date alone, which leaves the
+    /// clock at midnight, gives null. For an output that states the time to the millisecond.
+    /// </summary>
+    public static DateTime? ExactSessionStartUtc(GpsSession session, ConversionOptions opt) =>
+        session.StartUtc is not null || FirstFixUtc(session, opt, out _) is not null ? SessionStartUtc(session, opt) : null;
+
     public static DateTime? SessionStartUtc(GpsSession session, ConversionOptions opt)
     {
         DateTime? start = session.StartUtc;

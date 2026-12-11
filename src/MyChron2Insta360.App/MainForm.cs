@@ -26,6 +26,7 @@ public sealed class MainForm : Form
     private readonly CheckBox _fit = new() { Text = "FIT", Checked = true };
     private readonly CheckBox _imuCsv = new() { Text = "IMU CSV", Checked = true };
     private readonly CheckBox _toCsv = new() { Text = "Telemetry Overlay", Checked = true };
+    private readonly CheckBox _toPad = new() { Text = "Telemetry Overlay: add a lead-in row, as it skips the first data row", Checked = true };
     private readonly TextBox _iniPath = new() { PlaceholderText = "(MyChron2Insta360.ini, beside the exe)" };
     private readonly Label _formatHelp = new() { AutoSize = false, ForeColor = Color.DimGray };
     private readonly NumberUpDown _imuHz = new() { Minimum = 0, Maximum = 1000, Increment = 10, Value = 0 };
@@ -41,7 +42,7 @@ public sealed class MainForm : Form
     public MainForm(string[]? preload = null)
     {
         Text = "MyChron → Insta360";
-        ClientSize = new Size(640, 886);
+        ClientSize = new Size(640, 912);
         MinimumSize = new Size(560, 620);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 9F);
@@ -137,6 +138,13 @@ public sealed class MainForm : Form
             "Telemetry Overlay: one wide CSV with every logged channel (MyChron, or a .vbo's GPS).";
         Controls.Add(_formatHelp);
         y += 72;
+
+        // Telemetry Overlay skips the first data row of the file; a lead-in row is skipped instead.
+        _toPad.SetBounds(ctrlX, y - 4, ctrlW, 24);
+        _toPad.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _toCsv.CheckedChanged += (_, __) => _toPad.Enabled = _toCsv.Checked;
+        Controls.Add(_toPad);
+        y += 26;
 
         AddLabel("IMU rate (Hz):", x, y + 4, labelW);
         _imuHz.SetBounds(ctrlX, y, 90, 26);
@@ -385,7 +393,7 @@ public sealed class MainForm : Form
     /// the file written.
     /// </summary>
     private string WriteTelemetryOverlay(MyChronSource src, IReadOnlyList<ImuSample> imu,
-                                         string basePath, DateTime? startUtc)
+                                         string basePath, DateTime? startUtc, bool padFirstRow)
     {
         var channels = src.LoadChannels();
         var laps = src.LoadLaps();
@@ -396,9 +404,9 @@ public sealed class MainForm : Form
             Racer = src.Info?.Racer ?? "",
             Vehicle = src.Info?.Vehicle ?? "",
             Championship = src.Info?.Championship ?? "",
-            StartLocal = startUtc is DateTime utc
-                ? TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), TimeZoneInfo.Local)
-                : src.Info?.StartLocal,
+            StartUtc = startUtc,
+            StartLocal = src.Info?.StartLocal,
+            PadFirstRow = padFirstRow,
         };
         string path = basePath + "_TelemetryOverlay.csv";
         Log(channels.Count > 0 ? $"  Telemetry Overlay CSV, {channels.Count} channel(s) found:"
@@ -430,6 +438,7 @@ public sealed class MainForm : Form
                  : Cli.ParseD(typedTilt) is double deg ? deg.ToString("0.###", CultureInfo.InvariantCulture) : typedTilt,
             Merge = _merge.Checked,
             Trim = _trim.Checked,
+            ToPadFirstRow = _toPad.Checked,
             SourcesDir = AppSettings.SourcesDirOrDefault(_sourcesDir.Text),
             AlwaysOpenSourcesDir = _alwaysSourcesDir.Checked,
         };
@@ -442,6 +451,8 @@ public sealed class MainForm : Form
         _gpx.Checked = f.Contains("gpx") || f.Contains("both");
         _fit.Checked = f.Contains("fit") || f.Contains("both");
         _toCsv.Checked = f.Contains("telemetry-overlay") || f.Contains("telemetryoverlay") || f.Contains("to");
+        _toPad.Checked = s.ToPadFirstRow;
+        _toPad.Enabled = _toCsv.Checked;
         _imuCsv.Checked = s.ImuCsv;
         _outDir.Text = s.OutDir;
         _nudge.SetValue(s.Nudge);
@@ -700,7 +711,7 @@ public sealed class MainForm : Form
             MessageBox.Show(this, "Add at least one source: an .xrk / .xrz, a RaceStudio '_CSV' folder, a .vbo, an Insta360 video, or a folder holding them.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-        bool gpx = _gpx.Checked, fit = _fit.Checked, imuCsv = _imuCsv.Checked, toCsv = _toCsv.Checked;
+        bool gpx = _gpx.Checked, fit = _fit.Checked, imuCsv = _imuCsv.Checked, toCsv = _toCsv.Checked, toPad = _toPad.Checked;
         if (!gpx && !fit && !imuCsv && !toCsv)
         {
             MessageBox.Show(this, "Select at least one output (GPX, FIT, IMU CSV or Telemetry Overlay).", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -777,7 +788,7 @@ public sealed class MainForm : Form
                         // The AiM container describes one session, so this export stays per session
                         // even when the GPX and FIT are merged.
                         if (toCsv)
-                            written.Add(WriteTelemetryOverlay(src, im, Path.Combine(dir, src.BaseName), startUtc));
+                            written.Add(WriteTelemetryOverlay(src, im, Path.Combine(dir, src.BaseName), TrackBuilder.ExactSessionStartUtc(src.Gps, opt), toPad));
                         // A session with no clock cannot be placed on the merged timeline.
                         if (startUtc is not null) allImu.AddRange(im);
                     }
@@ -823,7 +834,7 @@ public sealed class MainForm : Form
                         if (fit) { var p = basePath + ".fit"; FitWriter.Write(p, segs, src.Gps.Name, ex); written.Add(p); }
                         if (imuCsv && imu.Count > 0) { var p = basePath + "_imu.csv"; ImuCsvWriter.Write(p, imu); written.Add(p); }
                         // Same levelled IMU stream the FIT and the IMU CSV get, never re-read from disk.
-                        if (toCsv) written.Add(WriteTelemetryOverlay(src, imu, basePath, startUtc));
+                        if (toCsv) written.Add(WriteTelemetryOverlay(src, imu, basePath, TrackBuilder.ExactSessionStartUtc(src.Gps, opt), toPad));
                     }
                 }
                 return (count: sessions.Count, sessionLines, written, totalPoints, merged);

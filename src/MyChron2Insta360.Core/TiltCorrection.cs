@@ -75,8 +75,8 @@ public static class TiltCorrection
         {
             double a = Math.Sqrt(s.Ax * s.Ax + s.Ay * s.Ay + s.Az * s.Az);
             if (Math.Abs(a - 1.0) > StaticAccelTolG) continue;
-            double w = Math.Sqrt(s.Gx * s.Gx + s.Gy * s.Gy + s.Gz * s.Gz);
-            if (w > StaticGyroDps) continue;
+            // Where the gyro took no reading (all of a stream without one), the accelerometer decides.
+            if (s.HasGyro && Math.Sqrt(s.Gx * s.Gx + s.Gy * s.Gy + s.Gz * s.Gz) > StaticGyroDps) continue;
             steady++;
             int b = (int)((s.ElapsedS - t0) / blockS);
             var c = sums.TryGetValue(b, out var v) ? v : default;

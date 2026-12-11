@@ -2,7 +2,8 @@
 
 **Status:** working spec, empirically verified against Telemetry Overlay 2026-06-26 build
 (`C:\Program Files\Telemetry Overlay\resources\app.asar`) and a real MyChron 6 session
-(58 laps, Erzgebirgsring/Lichtenberg, 2026-08-02).
+(58 laps, Erzgebirgsring/Lichtenberg, 2026-08-02). The time handling in §3 was re-verified on
+2026-12-11 against Telemetry Overlay 1.13.5 by running its own AiM parser on test files.
 
 **Goal for the implementer:** add an option to `MyChron2Insta360` that merges the per-channel
 `..._CSV` export folder into **one** CSV that
@@ -106,7 +107,7 @@ Reverse-engineered from a genuine RaceStudio3 export and confirmed against the p
 "Championship",""
 "Comment",""
 "Date","Sunday, August 2, 2026"                            <- "%A, %B %-d, %Y"
-"Time","6:22 PM"                                           <- "%-I:%M %p"
+"Time","6:22:00.920 PM GMT+0200"                           <- AiM writes "6:22 PM"; see "Time base"
 "Sample Rate","50"
 "Duration","3427"
 "Segment","Session"
@@ -116,6 +117,7 @@ Reverse-engineered from a genuine RaceStudio3 export and confirmed against the p
 "Time","GPS Speed","GPS Latitude",...                      <- header row
 "s","km/h","deg",...                                       <- units row
                                                            <- BLANK line
+"0.000","6.4944","50.83924070",...                         <- lead-in: a copy of the first row
 "0.000","6.4944","50.83924070",...                         <- data rows
 ```
 
@@ -143,6 +145,36 @@ Consequences:
   (`"Sample Rate"`) fails `^"s(ec)?"` — the parser keeps scanning.
 - The literal string `"AiM CSV File"` does **not** appear in the binary, so it is not the format
   signature. Keep the preamble anyway — the `Sample Rate` / `Beacon Markers` regexes read it.
+
+### Time base inside Telemetry Overlay **VERIFIED** (1.13.5)
+
+Found in its AiM parser (`main.jsc`, webpack module 114) and its renderer, then confirmed by calling
+that parser on test files under Telemetry Overlay's own runtime:
+
+- **Required lines.** Within the first 50 lines there must be a `"Format"` line and `"Date"` and
+  `"Time"` lines, each with at least one character inside the quotes. Otherwise the file does not load
+  ("Telemetry could not be found"). With no known start, write `"Unknown"` in both: the file loads
+  without a Date/Time stream.
+- **The start** is `new Date(Date + " " + Time)`, JavaScript's own date parser, on text from the first
+  3000 characters. Seconds and milliseconds are honoured; a time without a zone is read in the time
+  zone of the computer running Telemetry Overlay; an explicit offset (`GMT+0200`, `+02:00`, `UTC`, `Z`)
+  makes it absolute. `CEST` is invalid. A D/M/YYYY date is rewritten to YYYY-MM-DD first, so an M/D/YYYY
+  date (`10/24/2026`) is invalid and the file gets no Date/Time stream. The converter writes
+  `h:mm:ss.fff tt` plus the offset in force at that moment.
+- **Per-sample times are synthesised**, from the start and `Sample Rate` alone: data time
+  k × 1000 / rate, Date/Time = start + (k + 1) × 1000 / rate. The values in the `Time` column are
+  ignored (only its header and units are used to find the header; the column becomes an extra stream).
+  So the rows must be uniform, start at t = 0 and match `Sample Rate`, as the converter writes them.
+- **The first data row is skipped** (an off-by-one in the loop that finds it). The converter writes a
+  copy of the first row ahead of it and moves the start back one sample, so every real row is kept and
+  timed exactly (`--no-to-pad-first-row` leaves it out). A lead-in row cannot carry a negative time:
+  only rows matching `^"?\d` count as data.
+- **Time-like column names** in the alias table (`utc (ms)`, `datetime(utc)`, `timestamp (unix time)`,
+  `CLOCK (s)`) belong to other formats. In this one they never set the time; they become extra streams.
+- **The Time & Date gauge**, in its *GPS/File + Real time* interpretation, subtracts a positive sync
+  offset twice (`postDate.js`), so it shows the time early by that offset. Telemetry Overlay picks that
+  interpretation when the project is untrimmed and the video is within 10% of the data's length.
+  *GPS/File only* is exact. No file content can correct it.
 
 The parser also carries repair hacks for known-broken AiM exports (do not emit these):
 it rewrites `"GPS Longitude""Logger Temperature"` → `"GPS Longitude","Logger Temperature"`,

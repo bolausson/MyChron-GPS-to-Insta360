@@ -108,6 +108,7 @@ internal static class Cli
             double toRate = settings.ToRate;
             bool toInvertSteering = settings.ToInvertSteering;   // Telemetry Overlay renders steering mirrored
             bool toInvertLateral = settings.ToInvertLateral;     // off keeps the "seat of the pants" sense
+            bool toPadFirstRow = settings.ToPadFirstRow;         // Telemetry Overlay skips the first data row
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -154,6 +155,8 @@ internal static class Cli
                     case "--no-to-invert-steering": toInvertSteering = false; break;
                     case "--to-invert-lateral": toInvertLateral = true; break;
                     case "--no-to-invert-lateral": toInvertLateral = false; break;
+                    case "--to-pad-first-row": toPadFirstRow = true; break;
+                    case "--no-to-pad-first-row": toPadFirstRow = false; break;
                     case "--ini": Value(); break;      // already read, before this loop
                     case "--no-ini": break;
                     case "--nogui": break;
@@ -246,7 +249,7 @@ internal static class Cli
                         // even when the GPX and FIT are merged.
                         if (wantTo)
                             WriteTelemetryOverlay(src, opt, im, Path.Combine(dir, src.BaseName),
-                                                  toRate, toInvertSteering, toInvertLateral);
+                                                  toRate, toInvertSteering, toInvertLateral, toPadFirstRow);
                         // A session with no clock cannot be placed on the merged timeline.
                         if (TrackBuilder.SessionStartUtc(src.Gps, opt) is not DateTime su) continue;
                         foreach (var x in im) x.Utc = su.PlusSeconds(x.ElapsedS);
@@ -277,7 +280,7 @@ internal static class Cli
                     if (extras.Laps is { Count: > 0 } lapList) Console.WriteLine($"  {lapList.Count} lap(s) from the logger.");
                     // Same levelled IMU stream the FIT and the IMU CSV get, never re-read from disk.
                     if (formats.HasFlag(Outputs.TelemetryOverlay))
-                        WriteTelemetryOverlay(src, opt, imu, basePath, toRate, toInvertSteering, toInvertLateral);
+                        WriteTelemetryOverlay(src, opt, imu, basePath, toRate, toInvertSteering, toInvertLateral, toPadFirstRow);
                     if (writeImuCsv && imu.Count > 0)
                     {
                         string csv = basePath + "_imu.csv";
@@ -367,16 +370,19 @@ internal static class Cli
         var files = MyChronSources.Discover(inputs).Where(c => c.IsXrk).Select(c => c.Path).ToList();
         if (files.Count == 0) { Console.Error.WriteLine("Error: no .xrk/.xrz found in the input(s)."); return 2; }
 
-        bool allOk = true;
+        bool allOk = true, comparedWithDll = false;
         foreach (var file in files)
         {
             Console.WriteLine($"\n{Path.GetFileName(file)}");
             var mine = XrkReader.Load(file);
             Console.WriteLine($"  ours : {mine.Gps.Samples.Count} GPS, {mine.Imu.Count} IMU, " +
                               $"{mine.Channels.Count} channel(s), {mine.Laps.Count} lap(s)  [{mine.Info.Describe()}]");
+            if (mine.Info.UndefinedChannels > 0)
+                Console.WriteLine($"         {mine.Info.UndefinedChannels} channel id(s) log data without a definition; " +
+                                  "read past by their learned sample size");
             if (mine.Info.TotalBytes > 0)
-                Console.WriteLine($"         stepped over {mine.Info.UnreadBytes * 100.0 / mine.Info.TotalBytes:0.#}% of the file " +
-                                  "(vendor blocks this tool has no use for)");
+                Console.WriteLine($"         stepped over {mine.Info.UnreadBytes * 100.0 / mine.Info.TotalBytes:0.###}% of the file " +
+                                  "(bytes no message accounts for)");
 
             XrkData? dll = null;
             if (XrkReader.DllAvailable)
@@ -392,11 +398,12 @@ internal static class Cli
             Console.WriteLine(csv is null ? "  CSV  : no _CSV export beside it, skipping that comparison"
                                           : $"  CSV  : {csv.Count} channel file(s) in {Path.GetFileName(csvFolder)}");
 
-            if (dll is not null) allOk &= CompareToDll(mine, dll);
+            if (dll is not null) { comparedWithDll = true; allOk &= CompareToDll(mine, dll); }
             if (csv is not null) CompareToCsv(mine, csv);
         }
 
-        Console.WriteLine(allOk ? "\nOur parser matches AiM's library." : "\nDifferences found, see above.");
+        Console.WriteLine(!comparedWithDll ? "\nAiM's library was not available, so nothing was compared with it."
+                          : allOk ? "\nOur parser matches AiM's library." : "\nDifferences found, see above.");
         return allOk ? 0 : 1;
     }
 
@@ -453,6 +460,12 @@ internal static class Cli
         for (int i = 0; i < n; i++)
         {
             dt = Math.Max(dt, Math.Abs(at[i] - bt[i]));
+            // A reading missing in both (a moment the gyro did not sample) agrees; missing in one does not.
+            if (double.IsNaN(av[i]) || double.IsNaN(bv[i]))
+            {
+                if (double.IsNaN(av[i]) != double.IsNaN(bv[i])) dv = double.PositiveInfinity;
+                continue;
+            }
             dv = Math.Max(dv, Math.Abs(av[i] - bv[i]));
         }
         bool ok = av.Count == bv.Count && dt < 1e-9 && dv <= tol;
@@ -470,15 +483,18 @@ internal static class Cli
             List<double> times, values;
             if (RaceStudioChannelScan.IsImuChannel(c.Name))
             {
-                times = mine.Imu.Select(s => s.ElapsedS).ToList();
-                values = c.Name.ToLowerInvariant() switch
+                string axis = c.Name.ToLowerInvariant();
+                // The gyro columns hold only the moments the gyro really sampled.
+                var rows = axis.StartsWith("gyro") ? mine.Imu.Where(s => s.HasGyro).ToList() : mine.Imu;
+                times = rows.Select(s => s.ElapsedS).ToList();
+                values = axis switch
                 {
-                    "accelerometerx" => mine.Imu.Select(s => s.Ax).ToList(),
-                    "accelerometery" => mine.Imu.Select(s => s.Ay).ToList(),
-                    "accelerometerz" => mine.Imu.Select(s => s.Az).ToList(),
-                    "gyrox" => mine.Imu.Select(s => s.Gx).ToList(),
-                    "gyroy" => mine.Imu.Select(s => s.Gy).ToList(),
-                    _ => mine.Imu.Select(s => s.Gz).ToList(),
+                    "accelerometerx" => rows.Select(s => s.Ax).ToList(),
+                    "accelerometery" => rows.Select(s => s.Ay).ToList(),
+                    "accelerometerz" => rows.Select(s => s.Az).ToList(),
+                    "gyrox" => rows.Select(s => s.Gx).ToList(),
+                    "gyroy" => rows.Select(s => s.Gy).ToList(),
+                    _ => rows.Select(s => s.Gz).ToList(),
                 };
             }
             else
@@ -510,7 +526,8 @@ internal static class Cli
     /// whatever they happen to be.
     /// </summary>
     private static void WriteTelemetryOverlay(MyChronSource src, ConversionOptions opt, IReadOnlyList<ImuSample> imu,
-                                              string basePath, double rate, bool invertSteering, bool invertLateral)
+                                              string basePath, double rate, bool invertSteering, bool invertLateral,
+                                              bool padFirstRow)
     {
         var channels = src.LoadChannels();
         var laps = src.LoadLaps();
@@ -519,14 +536,14 @@ internal static class Cli
             RateHz = rate,
             InvertSteering = invertSteering,
             InvertLateral = invertLateral,
+            PadFirstRow = padFirstRow,
             // An xrk knows the track, racer and championship; a CSV export does not.
             SessionName = src.Info?.Track is { Length: > 0 } track ? track : src.Gps.Name,
             Racer = src.Info?.Racer ?? "",
             Vehicle = src.Info?.Vehicle ?? "",
             Championship = src.Info?.Championship ?? "",
-            StartLocal = TrackBuilder.SessionStartUtc(src.Gps, opt) is DateTime utc
-                ? TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), TimeZoneInfo.Local)
-                : src.Info?.StartLocal,
+            StartUtc = TrackBuilder.ExactSessionStartUtc(src.Gps, opt),
+            StartLocal = src.Info?.StartLocal,
         };
 
         string path = basePath + "_TelemetryOverlay.csv";
@@ -798,6 +815,8 @@ Options:
   --no-to-invert-steering   Keep the logged steering sign (default: negated, which is what
                             Telemetry Overlay's steering gauge expects).
   --to-invert-lateral       Negate lateral g (default: off, the 'seat of the pants' sense).
+  --no-to-pad-first-row     Leave out the lead-in row (default: written, because Telemetry
+                            Overlay skips the first data row; with it, every row is kept).
   -h, --help                Show this help.
   --version                 Show version.
 

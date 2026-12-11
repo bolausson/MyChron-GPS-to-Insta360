@@ -35,6 +35,7 @@ internal sealed class AppSettings
     public double ToRate = 50;
     public bool ToInvertSteering = true;
     public bool ToInvertLateral;
+    public bool ToPadFirstRow = true;   // GUI too
     public bool PreferXrk = true;
 
     // Sources pickers, GUI only
@@ -166,6 +167,7 @@ internal sealed class AppSettings
                     case "to-rate": s.ToRate = Num(s.ToRate); break;
                     case "to-invert-steering": s.ToInvertSteering = Bool(s.ToInvertSteering); break;
                     case "to-invert-lateral": s.ToInvertLateral = Bool(s.ToInvertLateral); break;
+                    case "to-pad-first-row": s.ToPadFirstRow = Bool(s.ToPadFirstRow); break;
                     case "prefer-xrk": s.PreferXrk = Bool(s.PreferXrk); break;
                     case "sources-dir": s.SourcesDir = value; break;
                     case "always-open-sources-dir": s.AlwaysOpenSourcesDir = Bool(s.AlwaysOpenSourcesDir); break;
@@ -218,6 +220,8 @@ internal sealed class AppSettings
         sb.AppendLine($"to-rate = {ToRate.ToString("0.###", ci)}");
         sb.AppendLine($"to-invert-steering = {Low(ToInvertSteering)}");
         sb.AppendLine($"to-invert-lateral = {Low(ToInvertLateral)}");
+        sb.AppendLine("# a lead-in row for Telemetry Overlay to skip, as it skips the first data row");
+        sb.AppendLine($"to-pad-first-row = {Low(ToPadFirstRow)}");
         sb.AppendLine();
         sb.AppendLine("# GUI only: where 'Add folder...' and 'Add file(s)...' start until Windows remembers");
         sb.AppendLine("# a pick, or every time when always-open-sources-dir is true");

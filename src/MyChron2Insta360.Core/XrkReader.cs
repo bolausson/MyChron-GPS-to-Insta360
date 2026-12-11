@@ -10,9 +10,12 @@ public sealed class XrkInfo
     public DateTime? StartLocal;      // as recorded by the logger, in its own local time
     public double DurationS;
     public int GpsWeek;               // exact GPS week, so iTOW needs no calendar hint
-    /// <summary>Bytes the parser stepped over, and the file size. A health signal, not an error:
-    /// the format carries vendor blocks this tool has no use for.</summary>
+    /// <summary>Bytes the parser stepped over because no message accounted for them, and the file
+    /// size. A health signal: on a healthy file it is zero or close to it.</summary>
     public long UnreadBytes, TotalBytes;
+    /// <summary>Channel ids that log data without a CHS definition, read past by a sample size learned
+    /// from the framing. A MyChron 6 has thirteen.</summary>
+    public int UndefinedChannels;
 
     public string Describe()
     {

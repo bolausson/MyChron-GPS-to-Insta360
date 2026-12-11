@@ -11,14 +11,21 @@ namespace MyChron2Insta360.Core;
 /// "&lt;h" + token + length + version + "&gt;" + payload + "&lt;" + token + checksum + "&gt;", and carry the
 /// channel definitions (CHS), GPS fixes, lap markers and session strings. Sample data arrives in "(S"
 /// (one sample), "(G" (one sample for each channel of a group), "(M" (a burst) and "(c" (expansion
-/// device) messages. Anything unrecognised is skipped a byte at a time until the stream re-syncs, which
-/// is how the reference implementation copes with vendor extensions.
+/// device) messages, whose length follows from the sample size their channel's CHS declares.
+///
+/// Some loggers also write data for channels they declare no CHS for: a MyChron 6 logs thirteen (the
+/// thermocouple inputs, wheel speed, jackshaft, pitch and yaw angle and an orientation quaternion, as
+/// another logger's CHS names the same ids). Their sample size is learned from the framing before the
+/// main pass, so those messages are stepped over whole. Anything still unrecognised is skipped a byte at
+/// a time until the stream re-syncs, and a data message found while re-syncing must also be plausible.
+/// Stepping through the inside of an undefined message once found a false burst, made of timecode and
+/// sample bytes, that swallowed 7 s of a race; nothing reported it.
 ///
 /// Format knowledge comes from libxrk (https://github.com/m3rlin45/libxrk), MIT licensed, which builds
 /// on TrackDataAnalysis by Scott Smith. See THIRD-PARTY-NOTICES.md. Nothing is copied or derived from
-/// AiM's own library; this is an independent implementation of the same file format, checked against a
-/// real session where it reproduces AiM's library exactly (identical sample times, values equal to
-/// float32 print precision) and matches the RaceStudio CSV export to that export's rounding.
+/// AiM's own library; this is an independent implementation of the same file format, checked against
+/// AiM's library on a real session (identical sample times, values equal to float32 print precision) and
+/// against RaceStudio's CSV export of nine more.
 /// </summary>
 public static class XrkBinary
 {
@@ -44,6 +51,24 @@ public static class XrkBinary
         [31] = "gear", [33] = "%", [43] = "kg",
     };
 
+    /// <summary>
+    /// The longest span of time one "(M" burst may cover. Real bursts span a few hundred ms (20 samples
+    /// at 50 Hz is 400 ms); the false one read from inside an undefined message claimed 1,049 s.
+    /// </summary>
+    private const int MaxBurstMs = 5000;
+
+    /// <summary>The same limit as a sample count, for a channel whose period is zero or unknown.</summary>
+    private const int MaxBurstSamples = 1024;
+
+    /// <summary>
+    /// While re-syncing, how far a data message's timecode may lie from the last accepted one. Real
+    /// messages stay within about 1.3 s of each other; a false one carries whatever bytes it was cut from.
+    /// </summary>
+    private const long MaxResyncDriftMs = 60_000;
+
+    /// <summary>Largest sample size tried when learning a channel that has no CHS.</summary>
+    private const int MaxLearnedSize = 64;
+
     private sealed class Channel
     {
         public int Index;
@@ -58,16 +83,29 @@ public static class XrkBinary
     {
         public Dictionary<int, Channel> Channels = new();
         public Dictionary<int, int[]> Groups = new();
+        public Dictionary<int, int> Undefined = new();    // learned sample size of ids that have no CHS
         public List<byte[]> Gps = new();
         public List<(int Number, long DurationMs, long EndMs)> Laps = new();
         public Dictionary<string, string> Strings = new(StringComparer.Ordinal);
         public long SkippedBytes;
+        public long? LastTc;                               // timecode of the last accepted data message
+        public long? LastGpsTc;                            // timecode of the last GPS record kept
+        public int LastLapNumber = -1;                     // lap number of the last LAP record kept
     }
 
-    public static XrkData Load(string path)
+    /// <summary>
+    /// A data message that frames: its kind letter, total length, timecode, channel or group index, the
+    /// number of samples, where they start, and the channel's period (bursts only).
+    /// </summary>
+    private readonly record struct Data(byte Kind, int Length, int Tc, int Index, int Count, int Offset, int PeriodMs);
+
+    public static XrkData Load(string path) => Load(File.ReadAllBytes(path), path);
+
+    /// <summary>Parses a logger file already in memory; <paramref name="path"/> only names it.</summary>
+    internal static XrkData Load(byte[] raw, string path)
     {
-        byte[] bytes = Decompress(File.ReadAllBytes(path));
-        var state = new State();
+        byte[] bytes = Decompress(raw);
+        var state = new State { Undefined = LearnUndefinedChannels(bytes) };
         Walk(bytes, state, 0);
 
         var data = new XrkData();
@@ -89,6 +127,7 @@ public static class XrkBinary
         ReadInfo(state, data);
         data.Info.UnreadBytes = state.SkippedBytes;
         data.Info.TotalBytes = bytes.Length;
+        data.Info.UndefinedChannels = state.Undefined.Count;
         return data;
     }
 
@@ -110,33 +149,50 @@ public static class XrkBinary
     private static void Walk(ReadOnlySpan<byte> d, State s, int depth)
     {
         int i = 0;
+        bool due = true;   // a message is due here: at the start, or right after the previous one
         while (i < d.Length - 1)
         {
-            // Header message: '<h' token(4) length(4) version(1) '>' payload '<' token(4) sum(2) '>'
-            if (d[i] == 0x3C && d[i + 1] == 0x68 && i + 12 <= d.Length)
+            var rest = d[i..];
+            int n = HeaderLength(rest);
+            if (n > 0)
             {
-                uint token = BinaryPrimitives.ReadUInt32LittleEndian(d[(i + 2)..]);
-                int len = BinaryPrimitives.ReadInt32LittleEndian(d[(i + 6)..]);
-                int end = i + 12 + len + 8;
-                if (len >= 0 && end <= d.Length && d[i + 11] == 0x3E)
-                {
-                    var payload = d.Slice(i + 12, len);
-                    OnHeader(TokenName(token), payload, s, depth);
-                    i = end;
-                    continue;
-                }
+                OnHeader(TokenName(BinaryPrimitives.ReadUInt32LittleEndian(rest[2..])), rest.Slice(12, n - 20), s, depth);
+                i += n;
+                due = true;
+                continue;
             }
-            if (d[i] == 0x28 && i + 8 <= d.Length)
+            if (rest[0] == 0x28 && FrameData(rest, s, out var m) && Plausible(rest, m, s, due))
             {
-                int consumed = OnData(d[i..], s);
-                if (consumed > 0) { i += consumed; continue; }
+                OnData(rest, m, s);
+                s.LastTc = m.Tc;
+                i += m.Length;
+                due = true;
+                continue;
             }
             s.SkippedBytes++;
             i++;
+            due = false;
         }
     }
 
-    /// <summary>Tokens are a little-endian uint32 of 3 or 4 ASCII characters, 3 padded with a space.</summary>
+    /// <summary>
+    /// The length of the complete header message that starts at d[0], or 0. Complete means its closing
+    /// '&lt;' token checksum '&gt;' sits where the length puts it, repeats the opening token, and carries the
+    /// byte sum of the payload, which is what every reference reader requires.
+    /// </summary>
+    private static int HeaderLength(ReadOnlySpan<byte> d)
+    {
+        if (d.Length < 20 || d[0] != 0x3C || d[1] != 0x68 || d[11] != 0x3E) return 0;
+        int len = BinaryPrimitives.ReadInt32LittleEndian(d[6..]);
+        if (len < 0 || len > d.Length - 20) return 0;
+        int end = 12 + len + 8;
+        if (d[end - 8] != 0x3C || d[end - 1] != 0x3E || !d.Slice(2, 4).SequenceEqual(d.Slice(end - 7, 4))) return 0;
+        uint sum = 0;
+        foreach (byte b in d.Slice(12, len)) sum += b;
+        return (ushort)sum == BinaryPrimitives.ReadUInt16LittleEndian(d[(end - 3)..]) ? end : 0;
+    }
+
+    /// <summary>Tokens are a little-endian uint32 of 3 or 4 ASCII characters, 3 padded with a space or NUL.</summary>
     private static string TokenName(uint token)
     {
         Span<char> c = stackalloc char[4];
@@ -156,6 +212,14 @@ public static class XrkBinary
             case "CHS" when p.Length >= 112:
             {
                 int idx = BinaryPrimitives.ReadUInt16LittleEndian(p);
+                // The configuration is written more than once. A repeated CHS only renames its channel,
+                // as in AiM's library and the reference readers, and what was collected for it stays.
+                if (s.Channels.TryGetValue(idx, out var known))
+                {
+                    known.ShortName = NullTerm(p.Slice(24, 8));
+                    known.Name = NullTerm(p.Slice(32, 24));
+                    break;
+                }
                 int unitByte = p[12];
                 string unit = Units.GetValueOrDefault(unitByte & 0x7F, "");
                 // A calibrated millivolt channel is reported in volts, which is how the logger's own
@@ -189,89 +253,268 @@ public static class XrkBinary
 
             case "GPS":
             case "GPS1":
-                if (p.Length >= 56) s.Gps.Add(p[..56].ToArray());
+            {
+                if (p.Length < 56) break;
+                // A logger sometimes writes a block of the file twice. A record no later than the last
+                // one kept is such a copy, and is left out so the track never steps back in time.
+                long tc = BinaryPrimitives.ReadInt32LittleEndian(p);
+                if (s.LastGpsTc is long last && tc <= last) break;
+                s.LastGpsTc = tc;
+                s.Gps.Add(p[..56].ToArray());
                 break;
+            }
 
             case "LAP" when p.Length >= 20:
+            {
+                // Only segment 0 is a lap; other segments are split times inside it. A lap number
+                // repeated straight after itself is the same lap written again. Both rules are AiM's
+                // library's and the reference readers'.
+                int number = BinaryPrimitives.ReadUInt16LittleEndian(p[2..]);
+                if (p[1] != 0 || number == s.LastLapNumber) break;
+                s.LastLapNumber = number;
+                // The 32-byte form (version 2) keeps the lap's end time at +28; its +16 only tracks the
+                // duration.
                 s.Laps.Add((s.Laps.Count + 1,
                             BinaryPrimitives.ReadUInt32LittleEndian(p[4..]),
-                            BinaryPrimitives.ReadUInt32LittleEndian(p[16..])));
+                            BinaryPrimitives.ReadUInt32LittleEndian(p.Length >= 32 ? p[28..] : p[16..])));
                 break;
+            }
 
             // Session strings. Keep the first non-empty one: the file repeats some of these empty.
-            case "RCR": case "VEH": case "CMP": case "VTY": case "NDV": case "TRK":
+            case "RCR": case "VEH": case "CMP": case "VTY": case "NDV":
             {
                 string v = NullTerm(p);
                 if (v.Length > 0 && !s.Strings.ContainsKey(token)) s.Strings[token] = v;
                 break;
             }
+
+            // The track, though, is the last one named: the first is whatever the logger had loaded when
+            // it was switched on, often the previous outing's track, and a later record replaces it once
+            // the logger has found where it is.
+            case "TRK":
+            {
+                string v = NullTerm(p);
+                if (v.Length > 0) s.Strings[token] = v;
+                break;
+            }
         }
     }
 
-    /// <summary>Returns the bytes consumed, or 0 if this is not a data message we can read.</summary>
-    private static int OnData(ReadOnlySpan<byte> d, State s)
+    /// <summary>The sample size of a channel: from its CHS, else learned, else 0 (unknown).</summary>
+    private static int SampleSize(State s, int idx) =>
+        s.Channels.TryGetValue(idx, out var ch) && ch.SampleSize > 0 ? ch.SampleSize : s.Undefined.GetValueOrDefault(idx);
+
+    /// <summary>The sample size a channel's CHS declares, or 0 without one.</summary>
+    private static int DefinedSize(State s, int idx) => s.Channels.TryGetValue(idx, out var ch) ? ch.SampleSize : 0;
+
+    /// <summary>
+    /// Whether a data message frames at d[0]: its channel's (or group's) sample sizes are known, a burst
+    /// is of a believable length, and the closing ')' sits exactly where the sizes put it.
+    /// </summary>
+    private static bool FrameData(ReadOnlySpan<byte> d, State s, out Data m)
     {
+        m = default;
+        if (d.Length < 10) return false;   // the shortest message: "(S" + tc + channel + 1 byte + ")"
         switch (d[1])
         {
             case 0x53:   // '(S' one sample
             {
                 int idx = BinaryPrimitives.ReadUInt16LittleEndian(d[6..]);
-                if (!s.Channels.TryGetValue(idx, out var ch) || ch.SampleSize == 0) return 0;
-                int total = 9 + ch.SampleSize;
-                if (total > d.Length || d[total - 1] != 0x29) return 0;
-                Add(ch, BinaryPrimitives.ReadInt32LittleEndian(d[2..]), d.Slice(8, ch.SampleSize));
-                return total;
+                int size = SampleSize(s, idx);
+                int total = 9 + size;
+                if (size == 0 || total > d.Length || d[total - 1] != 0x29) return false;
+                m = new Data(0x53, total, BinaryPrimitives.ReadInt32LittleEndian(d[2..]), idx, 1, 8, 0);
+                return true;
             }
 
             case 0x47:   // '(G' one sample for each channel of a group
             {
+                // Members without a CHS add no bytes, as in the reference readers, learned size or not.
                 int gi = BinaryPrimitives.ReadUInt16LittleEndian(d[6..]);
-                if (!s.Groups.TryGetValue(gi, out var members)) return 0;
-                int width = 0;
-                foreach (int m in members) width += s.Channels.TryGetValue(m, out var c) ? c.SampleSize : 0;
-                int total = 9 + width;
-                if (width == 0 || total > d.Length || d[total - 1] != 0x29) return 0;
-                int tc = BinaryPrimitives.ReadInt32LittleEndian(d[2..]);
-                int at = 8;
-                foreach (int m in members)
-                {
-                    if (!s.Channels.TryGetValue(m, out var c) || c.SampleSize == 0) continue;
-                    Add(c, tc, d.Slice(at, c.SampleSize));
-                    at += c.SampleSize;
-                }
-                return total;
+                if (!s.Groups.TryGetValue(gi, out var members)) return false;
+                long width = 0;
+                foreach (int member in members) width += DefinedSize(s, member);
+                long total = 9 + width;
+                if (width == 0 || total > d.Length || d[(int)total - 1] != 0x29) return false;
+                m = new Data(0x47, (int)total, BinaryPrimitives.ReadInt32LittleEndian(d[2..]), gi, 1, 8, 0);
+                return true;
             }
 
             case 0x4D:   // '(M' a burst, one sample per period
             {
+                if (d.Length < 12) return false;
                 int idx = BinaryPrimitives.ReadUInt16LittleEndian(d[6..]);
                 int count = BinaryPrimitives.ReadUInt16LittleEndian(d[8..]);
-                if (!s.Channels.TryGetValue(idx, out var ch) || ch.SampleSize == 0) return 0;
-                long width = (long)ch.SampleSize * count;
-                long total = 11 + width;
-                if (count == 0 || total > d.Length || d[(int)total - 1] != 0x29) return 0;
-                int tc = BinaryPrimitives.ReadInt32LittleEndian(d[2..]);
-                for (int k = 0; k < count; k++)
-                    Add(ch, tc + (long)k * ch.PeriodMs, d.Slice(10 + k * ch.SampleSize, ch.SampleSize));
-                return (int)total;
+                int size = SampleSize(s, idx);
+                int period = s.Channels.TryGetValue(idx, out var ch) ? ch.PeriodMs : 0;
+                if (size == 0 || count == 0) return false;
+                if (period > 0 ? (long)count * period > MaxBurstMs : count > MaxBurstSamples) return false;
+                long total = 11 + (long)size * count;
+                if (total > d.Length || d[(int)total - 1] != 0x29) return false;
+                m = new Data(0x4D, (int)total, BinaryPrimitives.ReadInt32LittleEndian(d[2..]), idx, count, 10, period);
+                return true;
             }
 
-            case 0x63:   // '(c' expansion device, the 12-byte form that carries a CHS-sized sample
+            case 0x63:   // '(c' expansion device, the form with tc at +7 and one CHS-sized sample at +11
             {
-                if (d.Length < 13 || d[2] != 0x00 || d[5] != 0x84 || d[6] != 0x06) return 0;
-                int idx = BinaryPrimitives.ReadUInt16LittleEndian(d[3..]) >> 3;
-                if (!s.Channels.TryGetValue(idx, out var ch) || ch.SampleSize == 0) return 0;
-                int total = 13 + ch.SampleSize;
-                if (total > d.Length || d[total - 1] != 0x29) return 0;
-                Add(ch, BinaryPrimitives.ReadInt32LittleEndian(d[7..]), d.Slice(12, ch.SampleSize));
-                return total;
+                if (d.Length < 13 || d[2] != 0x00 || d[5] != 0x84 || d[6] != 0x06) return false;
+                int field = BinaryPrimitives.ReadUInt16LittleEndian(d[3..]);
+                if ((field & 7) != 4) return false;
+                int idx = field >> 3;
+                int size = SampleSize(s, idx);
+                int total = 12 + size;
+                if (size == 0 || total > d.Length || d[total - 1] != 0x29) return false;
+                m = new Data(0x63, total, BinaryPrimitives.ReadInt32LittleEndian(d[7..]), idx, 1, 11, 0);
+                return true;
             }
         }
-        return 0;
+        return false;
+    }
+
+    /// <summary>
+    /// What a framed data message must also pass. Where no message is due (while re-syncing) it must be
+    /// followed by the start of another message or the end, and carry a timecode near the last accepted
+    /// one, unless the data after it agrees with its own timecode (the logger's clock really jumped).
+    /// And one longer than a short burst must not contain a complete header: a real message never does,
+    /// and a false one long enough to do damage nearly always swallows a GPS record.
+    /// </summary>
+    private static bool Plausible(ReadOnlySpan<byte> d, in Data m, State s, bool due)
+    {
+        if (!due)
+        {
+            var after = d[m.Length..];
+            if (!(after.Length == 0 || IsDataStart(after) || HeaderLength(after) > 0)) return false;
+            if (s.LastTc is long last)
+            {
+                long lastSample = m.Tc + (long)(m.Count - 1) * m.PeriodMs;
+                bool near = Math.Abs(m.Tc - last) <= MaxResyncDriftMs && Math.Abs(lastSample - last) <= MaxResyncDriftMs;
+                if (!near && !FollowedByAgreeingData(after, s, m.Tc)) return false;
+            }
+        }
+        return m.Length <= 64 || !ContainsHeader(d.Slice(1, m.Length - 1));
+    }
+
+    /// <summary>
+    /// Whether two more data messages follow, back to back (complete headers in between are stepped
+    /// over), with timecodes near <paramref name="tc"/>. After a real jump in the logger's clock the data
+    /// that follows agrees with the first message; after a false one, cut from unrelated bytes, it does not.
+    /// </summary>
+    private static bool FollowedByAgreeingData(ReadOnlySpan<byte> d, State s, int tc)
+    {
+        int found = 0;
+        for (int step = 0; step < 16 && found < 2; step++)
+        {
+            int n = HeaderLength(d);
+            if (n > 0) { d = d[n..]; continue; }
+            if (d.Length == 0 || d[0] != 0x28 || !FrameData(d, s, out var next) ||
+                Math.Abs((long)next.Tc - tc) > MaxResyncDriftMs) return false;
+            found++;
+            d = d[next.Length..];
+        }
+        return found == 2;
+    }
+
+    private static bool ContainsHeader(ReadOnlySpan<byte> d)
+    {
+        for (int at = d.IndexOf("<h"u8); at >= 0; at = Next(d, at, "<h"u8))
+            if (HeaderLength(d[at..]) > 0) return true;
+        return false;
+    }
+
+    private static bool IsDataStart(ReadOnlySpan<byte> d) =>
+        d.Length >= 2 && d[0] == 0x28 && d[1] is 0x53 or 0x47 or 0x4D or 0x63;
+
+    private static int Next(ReadOnlySpan<byte> d, int at, ReadOnlySpan<byte> what)
+    {
+        int k = d[(at + 1)..].IndexOf(what);
+        return k < 0 ? -1 : at + 1 + k;
+    }
+
+    /// <summary>
+    /// Learns the sample size of each channel id that carries "(S" or "(M" data but has no CHS anywhere
+    /// in the file. A candidate is such a message where a message can begin: at the start of the buffer,
+    /// or right after the ')' or '&gt;' that ends another. A size fits a candidate when it puts the closing
+    /// ')' where one is and the start of another message (or the end) right after it. The smallest size
+    /// that fits at least 90% of an id's candidates wins, since a size plus the following message's
+    /// length fits as well. On every real MyChron 6 file this gives the sizes another logger's CHS
+    /// declares for the same ids, and gives none to any other id.
+    /// </summary>
+    private static Dictionary<int, int> LearnUndefinedChannels(ReadOnlySpan<byte> d)
+    {
+        var defined = new HashSet<int>();
+        for (int at = d.IndexOf("<hCHS"u8); at >= 0; at = Next(d, at, "<hCHS"u8))
+            if (HeaderLength(d[at..]) >= 20 + 112) defined.Add(BinaryPrimitives.ReadUInt16LittleEndian(d[(at + 12)..]));
+
+        var seen = new Dictionary<int, int>();
+        var fits = new Dictionary<int, int[]>();
+        for (int at = d.IndexOf("("u8); at >= 0; at = Next(d, at, "("u8))
+        {
+            if (at + 11 > d.Length || (d[at + 1] != 0x53 && d[at + 1] != 0x4D)) continue;
+            if (at > 0 && d[at - 1] != 0x29 && d[at - 1] != 0x3E) continue;
+            int idx = BinaryPrimitives.ReadUInt16LittleEndian(d[(at + 6)..]);
+            if (defined.Contains(idx)) continue;
+            bool burst = d[at + 1] == 0x4D;
+            int count = burst ? BinaryPrimitives.ReadUInt16LittleEndian(d[(at + 8)..]) : 1;
+            if (count == 0 || count > MaxBurstSamples) continue;
+
+            seen[idx] = seen.GetValueOrDefault(idx) + 1;
+            if (!fits.TryGetValue(idx, out var votes)) fits[idx] = votes = new int[MaxLearnedSize + 1];
+            for (int size = 1; size <= MaxLearnedSize; size++)
+            {
+                long end = at + (burst ? 11 + (long)size * count : 9 + size);
+                if (end > d.Length) break;   // a larger size only reaches further
+                var after = d[(int)end..];
+                if (d[(int)end - 1] == 0x29 &&
+                    (after.Length == 0 || IsDataStart(after) || (after.Length >= 2 && after[0] == 0x3C && after[1] == 0x68)))
+                    votes[size]++;
+            }
+        }
+
+        var learned = new Dictionary<int, int>();
+        foreach (var (idx, n) in seen)
+        {
+            if (n < 3) continue;
+            for (int size = 1; size <= MaxLearnedSize; size++)
+                if (fits[idx][size] * 10 >= n * 9) { learned[idx] = size; break; }
+        }
+        return learned;
+    }
+
+    /// <summary>Stores the samples of an accepted data message. Channels without a CHS are only stepped over.</summary>
+    private static void OnData(ReadOnlySpan<byte> d, in Data m, State s)
+    {
+        switch (m.Kind)
+        {
+            case 0x47:
+            {
+                int at = m.Offset;
+                foreach (int member in s.Groups[m.Index])
+                {
+                    if (!s.Channels.TryGetValue(member, out var c) || c.SampleSize == 0) continue;
+                    Add(c, m.Tc, d.Slice(at, c.SampleSize));
+                    at += c.SampleSize;
+                }
+                break;
+            }
+
+            case 0x4D:
+                if (s.Channels.TryGetValue(m.Index, out var ch) && ch.SampleSize > 0)
+                    for (int k = 0; k < m.Count; k++)
+                        Add(ch, m.Tc + (long)k * m.PeriodMs, d.Slice(m.Offset + k * ch.SampleSize, ch.SampleSize));
+                break;
+
+            default:   // '(S' and '(c' carry one sample
+                if (s.Channels.TryGetValue(m.Index, out var one) && one.SampleSize > 0)
+                    Add(one, m.Tc, d.Slice(m.Offset, one.SampleSize));
+                break;
+        }
     }
 
     private static void Add(Channel ch, long timecodeMs, ReadOnlySpan<byte> raw)
     {
+        // A sample no later than the channel's last one is a copy, from a block of the file written
+        // twice; AiM's library keeps only samples later than the last, so a channel never steps back.
+        if (ch.Times.Count > 0 && timecodeMs <= ch.Times[^1]) return;
         double v = Decoder(ch.DecoderType) switch
         {
             Dec.F16 => (double)BitConverter.ToHalf(raw),
@@ -296,8 +539,9 @@ public static class XrkBinary
             // Source type 4 is the logger's own computed set (master clock, lap and predictive times,
             // best-lap differences, alarm thresholds, CAN containers) and 5 is the GPS container, which
             // is read from the GPS messages instead. Everything else is a real logged channel, so a
-            // logger with CAN or expansion probes keeps those.
-            if (ch.SourceType is 4 or 5) continue;
+            // logger with CAN or expansion probes keeps those. One kind of computed channel is a real
+            // measurement too: a voltage, which is how a MyChron 5S logs its battery.
+            if (ch.SourceType == 5 || (ch.SourceType == 4 && ch.Unit != "V")) continue;
             if (ch.Name.StartsWith("Accelerometer", StringComparison.OrdinalIgnoreCase)) { accel[ch.Name] = ch; continue; }
             if (ch.Name.StartsWith("Gyro", StringComparison.OrdinalIgnoreCase)) { gyro[ch.Name] = ch; continue; }
 
@@ -378,7 +622,9 @@ public static class XrkBinary
         data.Info.Racer = s.Strings.GetValueOrDefault("RCR", "");
         data.Info.Vehicle = s.Strings.GetValueOrDefault("VEH", "");
         data.Info.Championship = s.Strings.GetValueOrDefault("CMP", "");
-        data.Info.Track = s.Strings.GetValueOrDefault("TRK", "");
+        // AUTO_TRACK is the logger's name for a track it detected but has no name for.
+        string track = s.Strings.GetValueOrDefault("TRK", "");
+        data.Info.Track = track.Equals("AUTO_TRACK", StringComparison.OrdinalIgnoreCase) ? "" : track;
         data.Info.SessionType = s.Strings.GetValueOrDefault("VTY", "");
         if (data.Gps.Samples.Count > 0 && data.Info.GpsWeek > 0)
             data.Info.StartLocal = ItowTime.FromWeek(data.Info.GpsWeek, data.Gps.Samples[0].ItowMs).ToLocalTime();

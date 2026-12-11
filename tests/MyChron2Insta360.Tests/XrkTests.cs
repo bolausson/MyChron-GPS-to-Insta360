@@ -60,8 +60,92 @@ public class XrkMathTests
     {
         var imu = ImuBuilder.Join(new List<ImuBuilder.Triax> { new(0, 1, 2, 3) }, new List<ImuBuilder.Triax>());
         Assert.Single(imu);
-        Assert.Equal(0, imu[0].Gx);
+        Assert.False(imu[0].HasGyro);   // no reading is made up
         Assert.Equal(1, imu[0].Ax);
+    }
+
+    [Fact]
+    public void A_gyro_reading_is_never_borrowed_from_another_moment()
+    {
+        // As on a MyChron 6: the gyro starts 200 ms after the accelerometer, and later skips a sample.
+        // Those moments took the nearest reading, 20 to 200 ms away; now they have none.
+        var accel = Enumerable.Range(0, 30).Select(k => new ImuBuilder.Triax(k * 0.020, 0, 0, 1)).ToList();
+        var gyro = Enumerable.Range(10, 20).Where(k => k != 20)
+                             .Select(k => new ImuBuilder.Triax(k * 0.020 + 0.001, k, 0, 0)).ToList();
+        var imu = ImuBuilder.Join(accel, gyro);
+
+        Assert.Equal(30, imu.Count);
+        Assert.All(imu.Take(10), s => Assert.False(s.HasGyro));
+        Assert.False(imu[20].HasGyro);
+        Assert.Equal(gyro.Select(g => g.X), imu.Where(s => s.HasGyro).Select(s => s.Gx));
+    }
+
+    [Fact]
+    public void A_gyro_grid_half_a_period_off_still_pairs_every_row()
+    {
+        // Stretches of a MyChron 6 file put the gyro 10 ms off the accelerometer's 20 ms grid: every
+        // reading is then equally near two rows, and rounding decides which. Each row still gets one.
+        var accel = Enumerable.Range(0, 100).Select(k => new ImuBuilder.Triax(k * 0.020, 0, 0, 1)).ToList();
+        var gyro = Enumerable.Range(0, 100).Select(k => new ImuBuilder.Triax(k * 0.020 + 0.010, k, 0, 0)).ToList();
+        var imu = ImuBuilder.Join(accel, gyro);
+        Assert.All(imu, s => Assert.True(s.HasGyro));
+        Assert.Equal(100, imu.Select(s => s.Gx).Distinct().Count());
+    }
+
+    [Fact]
+    public void A_gyro_reading_goes_to_the_nearer_row()
+    {
+        // The reading at 34 ms is 14 ms from the row at 20 ms but 6 ms from the one at 40 ms.
+        var accel = new List<ImuBuilder.Triax> { new(0.000, 0, 0, 1), new(0.020, 0, 0, 1), new(0.040, 0, 0, 1) };
+        var gyro = new List<ImuBuilder.Triax> { new(0.001, 1, 0, 0), new(0.034, 2, 0, 0) };
+        var imu = ImuBuilder.Join(accel, gyro);
+        Assert.False(imu[1].HasGyro);
+        Assert.Equal(2, imu[2].Gx);
+    }
+
+    [Fact]
+    public void Tilt_is_found_in_a_stream_without_a_gyro()
+    {
+        // An accelerometer logged alone: its steady moments must still be found, not the session mean.
+        double tilt = 13 * Math.PI / 180;
+        var accel = Enumerable.Range(0, 2500)
+            .Select(k => new ImuBuilder.Triax(k * 0.020, Math.Sin(tilt) + (k % 7 - 3) * 0.002, 0, Math.Cos(tilt)))
+            .ToList();
+        var est = TiltCorrection.Detect(ImuBuilder.Join(accel, new List<ImuBuilder.Triax>()), out string? why);
+        Assert.NotNull(est);
+        Assert.True(est!.FromStatic, why ?? "fell back to the session mean");
+        Assert.Equal(13, est.AngleDeg, 0);
+    }
+
+    [Fact]
+    public void Only_a_gps_clock_counts_as_an_exact_start()
+    {
+        // Without a time of week the start is the date's midnight: fine to order sessions by, but not
+        // a time to state to the millisecond.
+        var opt = new ConversionOptions();
+        var dated = new GpsSession { DateHint = new DateTime(2026, 8, 1) };
+        dated.Samples.Add(new GpsSample { TimeRel = 0, ItowMs = double.NaN, Lat = 51, Lon = 11 });
+        Assert.NotNull(TrackBuilder.SessionStartUtc(dated, opt));
+        Assert.Null(TrackBuilder.ExactSessionStartUtc(dated, opt));
+
+        var timed = new GpsSession { GpsWeek = 2441 };
+        timed.Samples.Add(new GpsSample { TimeRel = 0.059, ItowMs = 574491480, Lat = 51, Lon = 11 });
+        Assert.Equal(TrackBuilder.SessionStartUtc(timed, opt), TrackBuilder.ExactSessionStartUtc(timed, opt));
+    }
+
+    [Fact]
+    public void A_gyro_reading_is_used_once()
+    {
+        // Two accelerometer samples 4 ms apart, both within reach of one gyro sample: only one gets it.
+        var accel = new List<ImuBuilder.Triax>
+        {
+            new(0.000, 0, 0, 1), new(0.020, 0, 0, 1), new(0.024, 0, 0, 1), new(0.040, 0, 0, 1), new(0.060, 0, 0, 1),
+        };
+        var gyro = new List<ImuBuilder.Triax> { new(0.001, 1, 0, 0), new(0.022, 2, 0, 0), new(0.041, 3, 0, 0), new(0.061, 4, 0, 0) };
+        var imu = ImuBuilder.Join(accel, gyro);
+
+        Assert.Equal(new[] { 1.0, 2.0, 3.0, 4.0 }, imu.Where(s => s.HasGyro).Select(s => s.Gx));
+        Assert.False(imu[2].HasGyro);
     }
 
     [Theory]
@@ -176,6 +260,51 @@ public class XrkFileTests
         // Accelerometer and gyro become the IMU stream, never ordinary channels.
         Assert.DoesNotContain(data.Channels, c => RaceStudioChannelScan.IsImuChannel(c.Name));
         Assert.Contains(data.Imu, s => s.Az != 0);
+    }
+
+    [Fact]
+    public void Every_complete_gps_record_in_the_file_is_decoded()
+    {
+        // A check that needs no second reader: count the GPS records whose frame is complete (closing
+        // token and payload checksum), and every one of them must come out, except a copy of an earlier
+        // one (a block some loggers write twice). A false message swallowed 172 of them in a real race
+        // file, with no other sign.
+        if (SampleFile is not string file) return;
+        byte[] bytes = File.ReadAllBytes(file);
+        if (bytes.Length > 1 && bytes[0] == 0x78)
+        {
+            using var z = new System.IO.Compression.ZLibStream(new MemoryStream(bytes), System.IO.Compression.CompressionMode.Decompress);
+            using var outp = new MemoryStream();
+            z.CopyTo(outp);
+            bytes = outp.ToArray();
+        }
+        int records = 0;
+        long lastTc = long.MinValue;
+        for (int at = bytes.AsSpan().IndexOf("<hGPS"u8); at >= 0;)
+        {
+            if (IsCompleteGpsRecord(bytes, at) && BitConverter.ToInt32(bytes, at + 12) is int tc && tc > lastTc)
+            {
+                records++;
+                lastTc = tc;
+            }
+            int next = bytes.AsSpan(at + 1).IndexOf("<hGPS"u8);
+            at = next < 0 ? -1 : at + 1 + next;
+        }
+
+        var data = XrkReader.Load(file);
+        Assert.Equal(records, data.Gps.Samples.Count);
+        Assert.True(data.Info.UnreadBytes * 100 <= data.Info.TotalBytes,
+                    $"stepped over {data.Info.UnreadBytes} of {data.Info.TotalBytes} bytes");
+    }
+
+    private static bool IsCompleteGpsRecord(byte[] b, int at)
+    {
+        const int len = 56, end = 12 + len + 8;
+        if (at + end > b.Length || BitConverter.ToInt32(b, at + 6) != len || b[at + 11] != '>') return false;
+        if (b[at + end - 8] != '<' || b[at + end - 1] != '>' || !b.AsSpan(at + 2, 4).SequenceEqual(b.AsSpan(at + end - 7, 4))) return false;
+        int sum = 0;
+        for (int k = 0; k < len; k++) sum += b[at + 12 + k];
+        return (sum & 0xFFFF) == BitConverter.ToUInt16(b, at + end - 3);
     }
 
     [Fact]

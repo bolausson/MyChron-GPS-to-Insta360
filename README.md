@@ -59,6 +59,11 @@ that column is simply skipped.
 
 One difference worth knowing: the logger records a few channels AiM's library does not hand out, such as
 `Luminosity` on a MyChron 6. Those are kept, so an xrk can produce a column the CSV export does not have.
+
+The second check needs no other software: every complete GPS record in the file must come out as a fix,
+except a copy of an earlier one.
+That is how a 7 s gap in one race was found, which RaceStudio's own export has too (it draws straight
+lines across it). This tool reads those 7 s; so there, and only there, it differs from RaceStudio.
 `--no-xrk` forces the CSV path. When a session exists as both a logger file and a `_CSV` folder, the
 logger file wins and the session is converted once, not twice.
 
@@ -157,6 +162,8 @@ encrypted. Export the session as `.vbo` in the Dragy Lap app instead; the tool s
 The IMU CSV is written by default; untick **IMU CSV** in the GUI or pass `--no-imu-csv` to skip it. Its
 columns are `utc, elapsed_s, accel_x_g, accel_y_g, accel_z_g, gyro_x_dps, gyro_y_dps, gyro_z_dps`. Note
 that each device uses its own axis directions, so MyChron and Insta360 axes are not directly comparable.
+The three gyro cells are empty where the gyroscope took no reading at that moment: on a MyChron 6 it
+starts 200 ms after the accelerometer, so the first few rows of a session have none.
 
 Because the Insta360 IMU runs near 1000 Hz, a full session makes a large CSV (about 70 MB for 17
 minutes). Use **IMU rate (Hz)** in the GUI or `--imu-hz` to downsample, for example `--imu-hz 50`.
@@ -196,6 +203,22 @@ Signs are a preference rather than a correctness question, since every gauge tha
 an invert box: steering is negated by default because the gauge renders it mirrored, and lateral g is
 left in the "seat of the pants" sense. `--no-to-invert-steering` and `--to-invert-lateral` swap either.
 `--to-rate` sets the output grid, 50 Hz by default, matching the native accel and gyro rate.
+
+**The clock.** Telemetry Overlay times every sample from the file's start date and time and its sample
+rate; it ignores the times in the Time column. The start is written to the millisecond with its UTC
+offset, `4:44:11.421 PM GMT+0200`, so the **Time & Date** gauge and syncing by timestamp come out exact
+on a computer in any time zone. (AiM's own export writes `4:44 PM`, which put every timestamp up to
+59 s early.)
+
+**Two quirks of Telemetry Overlay itself**, found in its code and checked with its own parser:
+
+- It skips the first data row of the file. A copy of that row is written ahead of it for it to skip, and
+  the start moves back one sample to match, so every row is kept and each is timed exactly. The box
+  under the output formats switches this lead-in row off, as does `--no-to-pad-first-row`.
+- With a positive sync offset, the Time & Date gauge's **GPS/File + Real time** interpretation shows the
+  time early by that offset: it subtracts the offset twice. Telemetry Overlay picks that mode by itself
+  when the video is about as long as the session. Set the gauge to **GPS/File only**, which is exact.
+  Nothing in the file can correct this, since the offset is set inside Telemetry Overlay.
 
 A `.vbo` gets this export too, with its GPS, heading and satellite count. It does not apply to Insta360
 video input. `docs/TelemetryOverlay-CSV-Spec.md` documents the file format in full.
@@ -379,6 +402,7 @@ MyChron2Insta360 --help
 | `--to-rate <hz>` | Telemetry Overlay grid rate (default 50) |
 | `--no-to-invert-steering` | Keep the logged steering sign (default: negated, matching the gauge) |
 | `--to-invert-lateral` | Negate lateral g (default: off, the "seat of the pants" sense) |
+| `--no-to-pad-first-row` | Leave out the lead-in row Telemetry Overlay skips (default: written) |
 | `--gps10` | Use `_GPS.csv` (10 Hz) instead of `_GPS_o.csv` (25 Hz). CSV exports only |
 | `--no-xrk` | Ignore `.xrk`/`.xrz` and use the RaceStudio CSV export instead |
 | `--verify-xrk` | Read an `.xrk` with this tool, AiM's library and the CSV export, and report differences |
@@ -435,6 +459,63 @@ publicly documented format, with no external tool required; the layout was cross
 and the output verified against ExifTool on real files.
 
 ## Changes
+
+### 1.4.2
+
+- Fixed: **a MyChron 6 session could silently lose a few seconds of data.** A MyChron 6 logs thirteen
+  channels it never defines in its file (thermocouple inputs, wheel speed, jackshaft, pitch and yaw
+  angle, an orientation quaternion). The reader stepped through their messages a byte at a time, and in
+  one race it read a false burst out of a timecode there that swallowed 7.1 s of lap 42: 172 GPS fixes
+  and every channel, without a word. It now learns those channels' sizes from the file and steps over
+  their messages whole, so a MyChron 6 file is read with no byte left over, and a message found while
+  re-syncing must also pass checks a false one fails. RaceStudio drops the same 7 s from its own export
+  and draws straight lines across the gap, so for that race this tool now gives more than RaceStudio
+  does. The other sample sessions come out exactly as before.
+- **A header record must be complete**, its closing token and checksum included, as in AiM's library. A
+  GPS record cut short at the very end of a file is no longer read with the start of the next record as
+  its tail, and the session details that record held come back.
+- Fixed: a channel defined a second time in a file kept only what was logged after the repeat. Loggers
+  that repeat their configuration, a MyChron 5S twice a second, lost nearly all of such a channel.
+- Fixed: expansion module data was read one byte off and dropped. It now comes out.
+- Fixed: the 32-byte lap records of other AiM loggers. Lap end times are read from the right place, and
+  split times inside a lap are no longer listed as laps.
+- Fixed: **the gyroscope no longer borrows readings.** On a MyChron 6 the gyro starts 200 ms after the
+  accelerometer, and either sensor skips a sample now and then. Each IMU row took the nearest gyro
+  reading however far away, so the first ten rows of a session repeated the reading from 200 ms later,
+  and a few rows later on repeated a neighbour's. Those moments now have no gyro reading: the IMU CSV
+  leaves the cells empty, the FIT carries only the readings taken, and the Telemetry Overlay rates
+  interpolate between them. Every other row is unchanged.
+- Fixed: **a block written twice is read once.** Some AiM loggers write part of a file a second time,
+  and it came out twice: the track stepped back in time and ran over the same stretch again, 13 s of it
+  in one sample file. As in AiM's library, only data later than what came before is kept now, which
+  also stops a channel logged three times over (a Toyota 86's lambda) from coming out three times. None
+  of the MyChron 6 sample sessions has either.
+- Fixed: the battery voltage of a MyChron 5S was left out, because that logger records it as a computed
+  channel. It now comes out, and Telemetry Overlay's voltage gauge reads it rather than a dead input the
+  logger records flat at 0.06 V: when two channels want the same column, one that varies wins.
+- Fixed: an unconnected thermocouple reads infinity, which filled its Telemetry Overlay column with NaN
+  (the Bigulia session had four). Such a channel is left out now, like one that reads all zero.
+- Fixed: **the track name** was whichever track the logger had loaded when switched on, often the
+  previous outing's: one session at Casteluccio said Bigulia. The last track named in the file counts
+  now, and the logger's placeholder for a track it has no name for counts as none, so the Telemetry
+  Overlay session is named after the file instead.
+- Fixed: **Telemetry Overlay's clock is exact.** It times every sample from the file's start time,
+  which was written to the minute, as AiM's own export does, so the Time & Date gauge and any sync by
+  timestamp came out up to 59 s early: 11.4 s for the Lichtenberg race. The start is now written to the
+  millisecond with its UTC offset, and checked with Telemetry Overlay's own parser on computers set to
+  three different time zones. A session with no clock at all is marked "Unknown": the empty date written
+  before made Telemetry Overlay reject the whole file. So is one dated by its folder alone, with no GPS
+  time of week, rather than given midnight as if it were exact.
+- New: **a lead-in row for Telemetry Overlay**, on by default. Telemetry Overlay skips the first data
+  row of the file, so a copy of it is written ahead for it to skip, and every real row is kept, each timed
+  exactly. The box under the output formats, `--no-to-pad-first-row`, or `to-pad-first-row = false` in
+  the settings file leaves it out.
+- The log suggests setting Telemetry Overlay's Time & Date gauge to **GPS/File only**: with a positive
+  sync offset, its GPS/File + Real time mode shows the time early by that offset, a Telemetry Overlay
+  bug that nothing in the file can correct.
+- `--verify-xrk` names the channels read past by a learned size, and reports the bytes no message
+  accounts for: none on a MyChron 6 file, where it said about a third before. It said "Our parser
+  matches AiM's library" even when that library was not installed; now it says nothing was compared.
 
 ### 1.4.1
 

@@ -173,6 +173,9 @@ public static class FitWriter
             g.SetTimestamp(new Dynastream.Fit.DateTime(t0));
             g.SetTimestampMs((ushort)t0.Millisecond);
 
+            // A gyro reading not taken at a moment is left out of the gyro message, not written as NaN;
+            // each sample carries its own time offset, so the gaps need nothing else.
+            int gk = 0;
             for (int k = 0; k < n; k++)
             {
                 var s = imu[i + k];
@@ -184,13 +187,15 @@ public static class FitWriter
                 a.SetCalibratedAccelY(k, (float)s.Ay);
                 a.SetCalibratedAccelZ(k, (float)s.Az);
 
-                g.SetSampleTimeOffset(k, off);
-                g.SetCalibratedGyroX(k, (float)s.Gx);
-                g.SetCalibratedGyroY(k, (float)s.Gy);
-                g.SetCalibratedGyroZ(k, (float)s.Gz);
+                if (!s.HasGyro) continue;
+                g.SetSampleTimeOffset(gk, off);
+                g.SetCalibratedGyroX(gk, (float)s.Gx);
+                g.SetCalibratedGyroY(gk, (float)s.Gy);
+                g.SetCalibratedGyroZ(gk, (float)s.Gz);
+                gk++;
             }
             encoder.Write(a);
-            encoder.Write(g);
+            if (gk > 0) encoder.Write(g);
         }
     }
 

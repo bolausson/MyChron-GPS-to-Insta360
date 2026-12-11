@@ -77,6 +77,12 @@ public static class TelemetryOverlayAliases
         name = name.Trim();
         units = units.Trim();
 
+        // Telemetry Overlay fills its Voltage stream from "Battery (V)" in preference to "Internal
+        // Battery (V)", wherever each stands in the file (checked with its own parser), so a real
+        // battery channel goes under the first. A MyChron 5S logs one beside a dead input.
+        if (name.Equals("Internal Battery", StringComparison.OrdinalIgnoreCase) && units == "V" && Contains("Battery", "V"))
+            return new ChannelHeader("Battery", "V", ChannelBinding.Renamed);
+
         if (Contains(name, units)) return new ChannelHeader(name, units, ChannelBinding.Alias);
 
         // The units alone may be wrong (Logger Temperature exports "C", the table wants "°C").
