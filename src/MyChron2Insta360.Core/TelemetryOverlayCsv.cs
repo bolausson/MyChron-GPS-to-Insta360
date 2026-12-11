@@ -111,14 +111,18 @@ public static class TelemetryOverlayCsv
             // Raw MyChron 6 IMU frame is X backward, Y right, Z up, so map it onto AiM's semantic
             // channels. This runs on already levelled samples; doing it the other way round would
             // rotate about the wrong axes.
-            var t = imu.Select(s => s.ElapsedS).ToList();
-            double lateralSign = opt.InvertLateral ? -1 : 1;
-            cols.Add(new("InlineAcc", "g", "0.00", Resample(t, imu.Select(s => -s.Ax).ToList(), grid)));
-            cols.Add(new("LateralAcc", "g", "0.00", Resample(t, imu.Select(s => lateralSign * s.Ay).ToList(), grid)));
-            cols.Add(new("VerticalAcc", "g", "0.00", Resample(t, imu.Select(s => s.Az).ToList(), grid)));
-            used.UnionWith(new[] { "InlineAcc", "LateralAcc", "VerticalAcc" });
+            // Each sensor is interpolated between the moments it really took a reading.
+            var accel = imu.Where(s => s.HasAccel).ToList();
+            if (accel.Count > 0)
+            {
+                var ta = accel.Select(s => s.ElapsedS).ToList();
+                double lateralSign = opt.InvertLateral ? -1 : 1;
+                cols.Add(new("InlineAcc", "g", "0.00", Resample(ta, accel.Select(s => -s.Ax).ToList(), grid)));
+                cols.Add(new("LateralAcc", "g", "0.00", Resample(ta, accel.Select(s => lateralSign * s.Ay).ToList(), grid)));
+                cols.Add(new("VerticalAcc", "g", "0.00", Resample(ta, accel.Select(s => s.Az).ToList(), grid)));
+                used.UnionWith(new[] { "InlineAcc", "LateralAcc", "VerticalAcc" });
+            }
 
-            // The gyro is interpolated between the moments it was really sampled.
             var gyro = imu.Where(s => s.HasGyro).ToList();
             if (gyro.Count > 0)
             {

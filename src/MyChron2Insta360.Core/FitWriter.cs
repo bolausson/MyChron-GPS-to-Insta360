@@ -173,28 +173,33 @@ public static class FitWriter
             g.SetTimestamp(new Dynastream.Fit.DateTime(t0));
             g.SetTimestampMs((ushort)t0.Millisecond);
 
-            // A gyro reading not taken at a moment is left out of the gyro message, not written as NaN;
-            // each sample carries its own time offset, so the gaps need nothing else.
-            int gk = 0;
+            // A reading a sensor did not take at a moment is left out of that sensor's message, not
+            // written as NaN; each sample carries its own time offset, so the gaps need nothing else.
+            int ak = 0, gk = 0;
             for (int k = 0; k < n; k++)
             {
                 var s = imu[i + k];
                 System.DateTime tk = Utc(s.Utc ?? fallbackStart.PlusSeconds(s.ElapsedS));
                 ushort off = (ushort)System.Math.Clamp((tk - t0).TotalMilliseconds, 0, 65535);
 
-                a.SetSampleTimeOffset(k, off);
-                a.SetCalibratedAccelX(k, (float)s.Ax);
-                a.SetCalibratedAccelY(k, (float)s.Ay);
-                a.SetCalibratedAccelZ(k, (float)s.Az);
-
-                if (!s.HasGyro) continue;
-                g.SetSampleTimeOffset(gk, off);
-                g.SetCalibratedGyroX(gk, (float)s.Gx);
-                g.SetCalibratedGyroY(gk, (float)s.Gy);
-                g.SetCalibratedGyroZ(gk, (float)s.Gz);
-                gk++;
+                if (s.HasAccel)
+                {
+                    a.SetSampleTimeOffset(ak, off);
+                    a.SetCalibratedAccelX(ak, (float)s.Ax);
+                    a.SetCalibratedAccelY(ak, (float)s.Ay);
+                    a.SetCalibratedAccelZ(ak, (float)s.Az);
+                    ak++;
+                }
+                if (s.HasGyro)
+                {
+                    g.SetSampleTimeOffset(gk, off);
+                    g.SetCalibratedGyroX(gk, (float)s.Gx);
+                    g.SetCalibratedGyroY(gk, (float)s.Gy);
+                    g.SetCalibratedGyroZ(gk, (float)s.Gz);
+                    gk++;
+                }
             }
-            encoder.Write(a);
+            if (ak > 0) encoder.Write(a);
             if (gk > 0) encoder.Write(g);
         }
     }

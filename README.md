@@ -162,8 +162,9 @@ encrypted. Export the session as `.vbo` in the Dragy Lap app instead; the tool s
 The IMU CSV is written by default; untick **IMU CSV** in the GUI or pass `--no-imu-csv` to skip it. Its
 columns are `utc, elapsed_s, accel_x_g, accel_y_g, accel_z_g, gyro_x_dps, gyro_y_dps, gyro_z_dps`. Note
 that each device uses its own axis directions, so MyChron and Insta360 axes are not directly comparable.
-The three gyro cells are empty where the gyroscope took no reading at that moment: on a MyChron 6 it
-starts 200 ms after the accelerometer, so the first few rows of a session have none.
+Either sensor's three cells are empty where it took no reading at that moment: on a MyChron 6 the gyro
+starts and ends 200 ms after the accelerometer, so a session's first few rows have no gyro reading and
+its last few no accelerometer reading.
 
 Because the Insta360 IMU runs near 1000 Hz, a full session makes a large CSV (about 70 MB for 17
 minutes). Use **IMU rate (Hz)** in the GUI or `--imu-hz` to downsample, for example `--imu-hz 50`.
@@ -459,6 +460,15 @@ publicly documented format, with no external tool required; the layout was cross
 and the output verified against ExifTool on real files.
 
 ## Changes
+
+### 1.4.3
+
+- **Every gyro reading is kept.** The IMU stream followed the accelerometer, so a gyro reading with no
+  accelerometer reading beside it was left out: the last 200 ms of most MyChron 6 sessions, where the
+  gyro runs on after the accelerometer stops, and the odd reading inside a gap in the accelerometer.
+  Such a reading now has a row of its own, its accelerometer cells empty, and the FIT and the Telemetry
+  Overlay rate channels carry it too. Checked against RaceStudio's exports of nine sessions: every gyro
+  and accelerometer reading comes out exactly once, and nothing else changes.
 
 ### 1.4.2
 

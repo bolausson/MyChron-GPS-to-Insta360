@@ -73,6 +73,7 @@ public static class TiltCorrection
 
         foreach (var s in imu)
         {
+            if (!s.HasAccel) continue;   // a gyro reading on its own says nothing about gravity
             double a = Math.Sqrt(s.Ax * s.Ax + s.Ay * s.Ay + s.Az * s.Az);
             if (Math.Abs(a - 1.0) > StaticAccelTolG) continue;
             // Where the gyro took no reading (all of a stream without one), the accelerometer decides.
@@ -124,12 +125,15 @@ public static class TiltCorrection
             // vehicle's own accelerations largely cancel, so this still points roughly at gravity, but
             // vertical shocks do not cancel and it can be several degrees out.
             double sx = 0, sy = 0, sz = 0;
-            foreach (var s in imu) { sx += s.Ax; sy += s.Ay; sz += s.Az; }
-            var n = Normalize(sx / imu.Count, sy / imu.Count, sz / imu.Count);
+            int count = 0;
+            foreach (var s in imu)
+                if (s.HasAccel) { sx += s.Ax; sy += s.Ay; sz += s.Az; count++; }
+            if (count == 0) { why = "no accelerometer data"; return null; }
+            var n = Normalize(sx / count, sy / count, sz / count);
             if (!n.Ok) { why = "no accelerometer data"; return null; }
             (gx, gy, gz) = (n.X, n.Y, n.Z);
-            magnitude = Math.Sqrt(sx * sx + sy * sy + sz * sz) / imu.Count;
-            used = imu.Count;
+            magnitude = Math.Sqrt(sx * sx + sy * sy + sz * sz) / count;
+            used = count;
             fromStatic = false;
         }
 

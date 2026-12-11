@@ -2,13 +2,16 @@ namespace MyChron2Insta360.Core;
 
 /// <summary>One inertial sample: 3-axis accelerometer (g) and 3-axis gyroscope (deg/s), on a common
 /// timebase. Both the MyChron and Insta360 sources normalize to these units so the IMU CSV is identical.
-/// The gyroscope is NaN where it was not sampled at this moment; writers leave such a value out.</summary>
+/// Either sensor is NaN where it took no reading at this moment; writers leave such a value out.</summary>
 public sealed class ImuSample
 {
     public double ElapsedS;    // seconds from the start of the recording
     public DateTime? Utc;      // absolute UTC when known (MyChron always; Insta360 after time alignment)
-    public double Ax, Ay, Az;  // accelerometer, g
+    public double Ax, Ay, Az;  // accelerometer, g; NaN where not sampled
     public double Gx, Gy, Gz;  // gyroscope, deg/s; NaN where not sampled
+
+    /// <summary>Whether this sample carries an accelerometer reading.</summary>
+    public bool HasAccel => !double.IsNaN(Ax);
 
     /// <summary>Whether this sample carries a gyroscope reading.</summary>
     public bool HasGyro => !double.IsNaN(Gx);
@@ -28,15 +31,16 @@ public static class ImuBuilder
     /// reading), and to one row only: a reading clearly closer to a row takes it over, and the one it
     /// displaces moves to its other neighbour if that row is free. A row no reading reaches has a NaN
     /// gyro, rather than a reading from another moment: on a MyChron 6 the gyro starts 200 ms after the
-    /// accelerometer, and either can skip a sample. Both lists must be in time order, as the sources are.
+    /// accelerometer, and either can skip a sample. A reading no row takes (the gyro's last 200 ms, or
+    /// one inside a gap in the accelerometer) gets a row of its own, its accelerometer NaN, in time order.
+    /// Both lists must be in time order, as the sources are.
     /// </summary>
     public static List<ImuSample> Join(IReadOnlyList<Triax> accel, IReadOnlyList<Triax> gyro)
     {
         var imu = new List<ImuSample>(Math.Max(accel.Count, gyro.Count));
         if (accel.Count == 0)
         {
-            foreach (var g in gyro)
-                imu.Add(new ImuSample { ElapsedS = g.T, Gx = g.X, Gy = g.Y, Gz = g.Z });
+            foreach (var g in gyro) imu.Add(GyroOnly(g));
             return imu;
         }
 
@@ -79,9 +83,18 @@ public static class ImuBuilder
             return true;
         }
 
+        var taken = new bool[gyro.Count];
+        foreach (int j in owner) if (j >= 0) taken[j] = true;
+
+        // The rows in time order: every accelerometer sample, with its gyro reading if it has one, and
+        // every gyro reading no row took, on its own.
+        int next = 0;   // the next gyro reading to consider for a row of its own
         for (int r = 0; r < accel.Count; r++)
         {
             var a = accel[r];
+            for (; next < gyro.Count && gyro[next].T < a.T; next++)
+                if (!taken[next]) imu.Add(GyroOnly(gyro[next]));
+
             var s = new ImuSample
             {
                 ElapsedS = a.T, Ax = a.X, Ay = a.Y, Az = a.Z,
@@ -90,8 +103,15 @@ public static class ImuBuilder
             if (owner[r] >= 0) (s.Gx, s.Gy, s.Gz) = (gyro[owner[r]].X, gyro[owner[r]].Y, gyro[owner[r]].Z);
             imu.Add(s);
         }
+        for (; next < gyro.Count; next++)
+            if (!taken[next]) imu.Add(GyroOnly(gyro[next]));
         return imu;
     }
+
+    private static ImuSample GyroOnly(Triax g) => new()
+    {
+        ElapsedS = g.T, Ax = double.NaN, Ay = double.NaN, Az = double.NaN, Gx = g.X, Gy = g.Y, Gz = g.Z,
+    };
 
     /// <summary>The typical spacing of a series; 20 ms (50 Hz) when it has too few samples to tell.</summary>
     private static double MedianInterval(IReadOnlyList<Triax> x)

@@ -10,12 +10,15 @@ public class ImuOutputTests
 {
     private static readonly DateTime T0 = new(2026, 10, 24, 14, 44, 11, 421, DateTimeKind.Utc);
 
-    /// <summary>20 samples at 50 Hz, the first 10 without a gyro reading, as at the start of a MyChron 6 session.</summary>
-    private static List<ImuSample> Stream() => Enumerable.Range(0, 20).Select(k => new ImuSample
+    /// <summary>
+    /// 25 samples at 50 Hz, as at the start and end of a MyChron 6 session: the first 10 without a gyro
+    /// reading, the last 5 gyro readings without an accelerometer one.
+    /// </summary>
+    private static List<ImuSample> Stream() => Enumerable.Range(0, 25).Select(k => new ImuSample
     {
         ElapsedS = k * 0.020,
         Utc = T0.AddSeconds(k * 0.020),
-        Ax = 0.1, Ay = 0.2, Az = 1.0,
+        Ax = k < 20 ? 0.1 : double.NaN, Ay = k < 20 ? 0.2 : double.NaN, Az = k < 20 ? 1.0 : double.NaN,
         Gx = k < 10 ? double.NaN : k, Gy = k < 10 ? double.NaN : 0, Gz = k < 10 ? double.NaN : -k,
     }).ToList();
 
@@ -31,13 +34,14 @@ public class ImuOutputTests
             var lines = File.ReadAllLines(path);
             Assert.EndsWith(",0.1,0.2,1,,,", lines[1]);
             Assert.EndsWith(",0.1,0.2,1,10,0,-10", lines[11]);
+            Assert.EndsWith(",0.4,,,,20,0,-20", lines[21]);   // a gyro reading with no accelerometer one
             Assert.DoesNotContain(lines, l => l.Contains("NaN"));
         }
         finally { File.Delete(path); }
     }
 
     [Fact]
-    public void The_fit_gyro_messages_carry_only_readings_taken()
+    public void The_fit_messages_carry_only_readings_taken()
     {
         string path = Temp(".fit");
         try
@@ -56,9 +60,9 @@ public class ImuOutputTests
             var accel = listener.FitMessages.AccelerometerDataMesgs;
             var gyro = listener.FitMessages.GyroscopeDataMesgs;
             Assert.Equal(20, accel.Sum(m => m.GetNumSampleTimeOffset()));
-            Assert.Equal(10, gyro.Sum(m => m.GetNumSampleTimeOffset()));
+            Assert.Equal(15, gyro.Sum(m => m.GetNumSampleTimeOffset()));
             var gx = gyro.SelectMany(m => Enumerable.Range(0, m.GetNumCalibratedGyroX()).Select(i => (double)m.GetCalibratedGyroX(i)!.Value)).ToList();
-            Assert.Equal(Enumerable.Range(10, 10).Select(k => (double)k), gx);
+            Assert.Equal(Enumerable.Range(10, 15).Select(k => (double)k), gx);
             // The first gyro reading sits 200 ms into its message, where it was taken.
             Assert.Equal(200, (int)gyro[0].GetSampleTimeOffset(0)!.Value);
         }
@@ -125,6 +129,7 @@ public class ImuOutputTests
             var csv = new AimCsv(path);
             var roll = csv.Column("RollRate");
             Assert.All(roll, v => Assert.False(double.IsNaN(v)));
+            Assert.All(csv.Column("InlineAcc"), v => Assert.Equal(-0.1, v, 9));   // gyro-only rows add no NaN
             // Before the first reading the column holds that first reading (-Gx), as every column does
             // before its first sample; after it, the readings themselves.
             Assert.Equal(-10, roll[0], 9);

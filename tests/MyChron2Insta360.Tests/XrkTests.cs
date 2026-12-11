@@ -134,6 +134,44 @@ public class XrkMathTests
     }
 
     [Fact]
+    public void A_gyro_reading_no_row_takes_gets_a_row_of_its_own()
+    {
+        // On a MyChron 6 the gyro runs 200 ms past the accelerometer, and either can skip samples. A
+        // reading no accelerometer row takes is kept, on its own row with no accelerometer reading.
+        var accel = new List<ImuBuilder.Triax>
+        {
+            new(0.000, 0, 0, 1), new(0.020, 0, 0, 1), new(0.100, 0, 0, 1), new(0.120, 0, 0, 1),
+        };
+        var gyro = new List<ImuBuilder.Triax>
+        {
+            new(0.001, 1, 0, 0), new(0.021, 2, 0, 0), new(0.061, 3, 0, 0), new(0.101, 4, 0, 0),
+            new(0.121, 5, 0, 0), new(0.141, 6, 0, 0), new(0.161, 7, 0, 0),
+        };
+        var imu = ImuBuilder.Join(accel, gyro);
+
+        Assert.Equal(new[] { 0.000, 0.020, 0.061, 0.100, 0.120, 0.141, 0.161 }, imu.Select(s => s.ElapsedS));
+        Assert.Equal(new[] { true, true, false, true, true, false, false }, imu.Select(s => s.HasAccel));
+        Assert.Equal(gyro.Select(g => g.X), imu.Select(s => s.Gx));   // every reading, once, in order
+    }
+
+    [Fact]
+    public void Gyro_readings_on_their_own_rows_leave_the_tilt_alone()
+    {
+        double tilt = 13 * Math.PI / 180;
+        var accel = Enumerable.Range(0, 2500)
+            .Select(k => new ImuBuilder.Triax(k * 0.020, Math.Sin(tilt) + (k % 7 - 3) * 0.002, 0, Math.Cos(tilt)))
+            .ToList();
+        var gyro = Enumerable.Range(0, 2510).Select(k => new ImuBuilder.Triax(k * 0.020 + 0.001, 0.1, 0, 0)).ToList();
+        var imu = ImuBuilder.Join(accel, gyro);
+        Assert.Equal(10, imu.Count(s => !s.HasAccel));
+
+        var est = TiltCorrection.Detect(imu, out string? why);
+        Assert.NotNull(est);
+        Assert.True(est!.FromStatic, why ?? "fell back to the session mean");
+        Assert.Equal(13, est.AngleDeg, 0);
+    }
+
+    [Fact]
     public void A_gyro_reading_is_used_once()
     {
         // Two accelerometer samples 4 ms apart, both within reach of one gyro sample: only one gets it.
@@ -314,7 +352,7 @@ public class XrkFileTests
 
         var data = XrkReader.Load(file);
         // Whatever the mount angle, the vector magnitude must average about 1 g.
-        double mean = data.Imu.Average(s => Math.Sqrt(s.Ax * s.Ax + s.Ay * s.Ay + s.Az * s.Az));
+        double mean = data.Imu.Where(s => s.HasAccel).Average(s => Math.Sqrt(s.Ax * s.Ax + s.Ay * s.Ay + s.Az * s.Az));
         Assert.InRange(mean, 0.8, 1.3);
     }
 }

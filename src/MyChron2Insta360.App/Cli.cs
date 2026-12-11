@@ -484,8 +484,9 @@ internal static class Cli
             if (RaceStudioChannelScan.IsImuChannel(c.Name))
             {
                 string axis = c.Name.ToLowerInvariant();
-                // The gyro columns hold only the moments the gyro really sampled.
-                var rows = axis.StartsWith("gyro") ? mine.Imu.Where(s => s.HasGyro).ToList() : mine.Imu;
+                // Each column holds only the moments its sensor really sampled.
+                var rows = axis.StartsWith("gyro") ? mine.Imu.Where(s => s.HasGyro).ToList()
+                                                   : mine.Imu.Where(s => s.HasAccel).ToList();
                 times = rows.Select(s => s.ElapsedS).ToList();
                 values = axis switch
                 {
