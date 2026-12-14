@@ -44,6 +44,8 @@ publish a library for reading these files, but it is proprietary and could not b
 project, so this tool implements the format itself. Format knowledge comes from
 [libxrk](https://github.com/m3rlin45/libxrk), an independent MIT-licensed implementation, and through it
 from TrackDataAnalysis by Scott Smith. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[docs/XRK-Format.md](docs/XRK-Format.md) describes the format and every rule the reader follows, for
+anyone writing their own reader.
 
 It is checked, not assumed. `--verify-xrk` reads a file three ways and prints the differences:
 
@@ -448,7 +450,7 @@ src/
                            TelemetryOverlayCsv + TelemetryOverlayAliases (merged AiM CSV)
   MyChron2Insta360.App/    single .exe: CLI (Cli.cs) + WinForms GUI (MainForm.cs)
 tests/                     xunit tests, including the Telemetry Overlay export end to end
-docs/                      TelemetryOverlay-CSV-Spec.md and the extracted channel alias table
+docs/                      XRK-Format.md, TelemetryOverlay-CSV-Spec.md and the extracted channel alias table
 ```
 
 Run the tests with `dotnet test tests/MyChron2Insta360.Tests`.
